@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Driftwise — AI Travel Planner</title>
+  <meta name="description" content="Driftwise builds a day-by-day travel itinerary around your dates, budget and interests in seconds.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="glow glow-a" aria-hidden="true"></div>
+  <div class="glow glow-b" aria-hidden="true"></div>
+
+  <header class="nav" id="top">
+    <div class="container nav-inner">
+      <a href="#top" class="logo" aria-label="Driftwise home">
+        <span class="logo-mark" aria-hidden="true"></span>Driftwise
+      </a>
+      <button class="nav-toggle" aria-label="Toggle menu" aria-expanded="false" aria-controls="nav-links">
+        <span></span><span></span>
+      </button>
+      <nav class="nav-links" id="nav-links">
+        <a href="#how">How it works</a>
+        <a href="#features">Features</a>
+        <a href="#planner">Try it</a>
+        <a href="#faq">FAQ</a>
+        <a href="#planner" class="btn btn-small btn-primary">Plan a trip</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero container">
+      <div class="hero-copy">
+        <p class="eyebrow">AI travel planner</p>
+        <h1>Your whole trip, planned in <em>seconds</em>.</h1>
+        <p class="lead">Pick a city, or just tell Driftwise your budget. Build each day from places worth visiting, and it keeps the whole trip within what you can spend.</p>
+        <div class="hero-actions">
+          <a href="#planner" class="btn btn-primary">Try the planner</a>
+          <a href="#how" class="btn btn-ghost">See how it works</a>
+        </div>
+        <ul class="hero-points">
+          <li>No sign-up</li>
+          <li>Every country</li>
+          <li>Budget optimizer</li>
+        </ul>
+      </div>
+
+      <div class="hero-visual">
+        <div class="globe-wrap">
+          <div class="globe" id="globe" role="img" aria-label="Interactive 3D globe showing Driftwise destinations"></div>
+          <div class="globe-shadow" aria-hidden="true"></div>
+          <div class="float-card float-a" aria-hidden="true">
+            <p class="float-kicker">Goa · 2 days</p>
+            <p class="float-title">Within budget</p>
+          </div>
+          <div class="float-card float-b" aria-hidden="true">
+            <p class="float-kicker">Day 1 · Old Pune</p>
+            <p class="float-title">Shaniwar Wada</p>
+          </div>
+        </div>
+        <div class="globe-chips" id="globe-chips">
+          <button type="button" data-city="Pune">Pune</button>
+          <button type="button" data-city="Goa">Goa</button>
+          <button type="button" data-city="Paris">Paris</button>
+          <button type="button" data-city="Tokyo">Tokyo</button>
+          <button type="button" data-city="New York City">New York</button>
+          <button type="button" data-city="Honolulu">Hawaii</button>
+          <button type="button" data-city="Dubai">Dubai</button>
+          <button type="button" data-city="London">London</button>
+          <button type="button" data-city="Bali">Bali</button>
+          <button type="button" data-city="Sydney">Sydney</button>
+        </div>
+        <p class="globe-hint">Drag the globe to spin it, pick a place, or search anywhere on Earth below</p>
+      </div>
+    </section>
+
+    <!-- How it works -->
+    <section class="section container" id="how">
+      <div class="section-head reveal">
+        <p class="eyebrow">How it works</p>
+        <h2>Three steps from idea to itinerary</h2>
+      </div>
+      <div class="steps">
+        <article class="step reveal">
+          <span class="step-num">01</span>
+          <h3>Pick a city or a budget</h3>
+          <p>Know where you're going? Choose it. Only know what you can spend? Get the cities that fit.</p>
+        </article>
+        <article class="step reveal">
+          <span class="step-num">02</span>
+          <h3>Build each day</h3>
+          <p>Choose an area for every day, then pick up to two places to visit there.</p>
+        </article>
+        <article class="step reveal">
+          <span class="step-num">03</span>
+          <h3>Stay on budget</h3>
+          <p>Watch the total as you go. If you overspend, the planner suggests what to cut.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section class="section container" id="features">
+      <div class="section-head reveal">
+        <p class="eyebrow">Features</p>
+        <h2>Everything a good trip needs, in one plan</h2>
+      </div>
+      <div class="features">
+        <article class="feature reveal">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+          <h3>Day-by-day itineraries</h3>
+          <p>Plan one area a day so you spend your time exploring, not stuck in traffic between neighbourhoods.</p>
+        </article>
+        <article class="feature reveal">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c0-1.2-1.3-2-3-2s-3 .8-3 2 1.3 2 3 2.5 3 1.300 3 2.500-1.300 2-3 2-3-.8-3-2"/></svg>
+          <h3>Budget-aware</h3>
+          <p>Your total updates with every pick, with a live check against what you can spend.</p>
+        </article>
+        <article class="feature reveal">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7-4.500-7-10a4 4 0 0 1 7-2.600A4 4 0 0 1 19 11c0 5.500-7 10-7 10z"/></svg>
+          <h3>Only know your budget?</h3>
+          <p>Tell it how much you have and for how long, and it recommends the cities that fit.</p>
+        </article>
+        <article class="feature reveal">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s7-6.200 7-12a7 7 0 1 0-14 0c0 5.800 7 12 7 12z"/><circle cx="12" cy="10" r="2.500"/></svg>
+          <h3>Local favourites</h3>
+          <p>A mix of the landmarks worth the queue and the neighbourhood spots that make a trip memorable.</p>
+        </article>
+        <article class="feature reveal">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14-5.300L20 8M20 4v4h-4M20 12a8 8 0 0 1-14 5.300L4 16M4 20v-4h4"/></svg>
+          <h3>Smart budget cuts</h3>
+          <p>Over budget? It suggests the smallest cut that gets you back on track, and never touches your meals.</p>
+        </article>
+        <article class="feature reveal">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2"/></svg>
+          <h3>Take it with you</h3>
+          <p>Copy the full plan in one click and drop it into your notes, a chat, or an email to your travel group.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Planner demo -->
+    <section class="section container" id="planner">
+      <div class="section-head reveal">
+        <p class="eyebrow">Try it</p>
+        <h2>Plan your trip</h2>
+        <p class="section-sub">Type any city, town or village, browse every country and state, or start from your budget. Then build each day and the planner keeps you on track.</p>
+      </div>
+
+      <div class="planner reveal">
+        <form class="planner-form" id="planner-form" onsubmit="return false">
+          <fieldset class="field">
+            <legend>How do you want to plan?</legend>
+            <div class="segmented">
+              <label><input type="radio" name="mode" value="city" checked><span>I know where I'm going</span></label>
+              <label><input type="radio" name="mode" value="budget"><span>I only know my budget</span></label>
+            </div>
+          </fieldset>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="days">Days</label>
+              <input type="number" id="days" name="days" min="1" value="2" inputmode="numeric">
+            </div>
+            <div class="field">
+              <label for="travellers">Travellers</label>
+              <input type="number" id="travellers" name="travellers" min="1" max="20" value="1" inputmode="numeric">
+            </div>
+            <div class="field">
+              <label for="budget" title="Total budget for the whole group, in US dollars">Budget ($)</label>
+              <input type="number" id="budget" name="budget" min="0" step="10" value="300" inputmode="numeric">
+            </div>
+          </div>
+
+          <div class="field" id="city-field">
+            <label for="city-search">Destination</label>
+            <div class="search-row">
+              <input type="text" id="city-search" placeholder="Any city, town or village" autocomplete="off" maxlength="80">
+              <button type="button" class="btn btn-primary btn-small" id="city-go">Find places</button>
+            </div>
+            <p class="hint status-line" id="city-status" role="status"></p>
+            <div class="city-picks" id="city-picks" aria-label="Cities you've loaded"></div>
+
+            <div class="browse">
+              <p class="field-label">Or browse every country</p>
+              <select id="browse-country" aria-label="Country">
+                <option value="">Choose a country…</option>
+              </select>
+              <select id="browse-state" aria-label="State, province or region" disabled>
+                <option value="">Whole country</option>
+              </select>
+              <button type="button" class="btn btn-ghost btn-small btn-block" id="browse-go" disabled>Plan this place</button>
+            </div>
+          </div>
+
+          <div class="field" id="recommend-field" hidden>
+            <p class="field-label">Cities that fit your budget</p>
+            <div class="recs" id="recommendations"></div>
+            <button type="button" class="btn btn-ghost btn-small btn-block suggest-btn" id="suggest-btn">Suggest cities worldwide</button>
+            <p class="hint status-line" id="suggest-status" role="status"></p>
+          </div>
+        </form>
+
+        <div class="planner-output">
+          <div id="days-list"></div>
+          <div class="summary" id="summary" aria-live="polite"></div>
+          <article class="itinerary" id="itinerary" hidden></article>
+        </div>
+      </div>
+      <p class="planner-note">Places, descriptions and tips for searched destinations come from <a href="https://en.wikivoyage.org" target="_blank" rel="noopener">Wikivoyage</a> and <a href="https://en.wikipedia.org" target="_blank" rel="noopener">Wikipedia</a> (free under <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener">CC BY-SA</a>), and maps, villages and restaurants from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>. Prices are in US dollars, converted from local prices or estimated, so check them before you go.</p>
+    </section>
+
+    <!-- FAQ -->
+    <section class="section container narrow" id="faq">
+      <div class="section-head reveal">
+        <p class="eyebrow">FAQ</p>
+        <h2>Questions, answered</h2>
+      </div>
+      <div class="faq reveal">
+        <details>
+          <summary>How does Driftwise build an itinerary?</summary>
+          <p>You choose a city, or give a budget and it recommends cities that fit. You pick up to two places a day and it adds everything up. If you go over budget, it suggests what to cut, starting with extras and never your meals.</p>
+        </details>
+        <details>
+          <summary>Can I change the plan as I go?</summary>
+          <p>Yes. Swap the area or places on any day and the total and budget check update straight away.</p>
+        </details>
+        <details>
+          <summary>Are the prices exact?</summary>
+          <p>No. Costs are estimates to help you compare options. Always check current prices before you book.</p>
+        </details>
+        <details>
+          <summary>Does Driftwise book flights and hotels?</summary>
+          <p>Not yet. Today it focuses on planning what you do each day. Booking is on the roadmap.</p>
+        </details>
+      </div>
+    </section>
+
+    <!-- Call to action -->
+    <section class="section container" id="start">
+      <div class="cta reveal">
+        <h2>Where to next?</h2>
+        <p>Pick any place on Earth and plan your days in a couple of minutes. It's free.</p>
+        <a href="#planner" class="btn btn-primary cta-btn">Start planning</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <a href="#top" class="logo"><span class="logo-mark" aria-hidden="true"></span>Driftwise</a>
+      <nav class="footer-links">
+        <a href="#features">Features</a>
+        <a href="#planner">Try it</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <p class="footer-copy">© <span id="year"></span> Driftwise. All rights reserved.</p>
+    </div>
+  </footer>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="data.js"></script>
+  <script src="globe.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
