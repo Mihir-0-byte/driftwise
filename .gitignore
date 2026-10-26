@@ -1,0 +1,6 @@
+# Places looked up from the travel guide (recreated automatically)
+city_cache.json
+
+# Python
+__pycache__/
+*.pyc

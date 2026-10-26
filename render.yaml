@@ -1,0 +1,14 @@
+# render.yaml: tells Render (https://render.com) how to run Driftwise online.
+# Render reads this file automatically when you create a "Blueprint" from
+# your GitHub repository. See "Put it online" in README.md.
+services:
+  - type: web
+    name: driftwise
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # One worker keeps requests to the travel guide polite and shares one cache
+    startCommand: gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
