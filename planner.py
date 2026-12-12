@@ -22,20 +22,28 @@ PLACES_PER_DAY = 2
 # 1. BUDGET FUNCTIONS
 # ---------------------------------------------------------------------------
 
+def money(amount):
+    """Show dollars nicely: 12 -> "$12", 0.3 -> "$0.30"."""
+    amount = round(amount, 2)
+    if amount == int(amount):
+        return f"${int(amount)}"
+    return f"${amount:.2f}"
+
+
 def calculate_total(trip):
     """Add up the cost of every item in the trip."""
     total = 0
     for item in trip:
         total = total + item["cost"]
-    return total
+    return round(total, 2)   # round away tiny errors like 18.299999999
 
 
 def check_budget(total, budget):
     """Return a message saying whether the total fits the budget."""
     if total <= budget:
-        return f"Within budget! You have ${budget - total} left."
+        return f"Within budget! You have {money(budget - total)} left."
     else:
-        return f"Over budget by ${total - budget}."
+        return f"Over budget by {money(total - budget)}."
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +93,9 @@ def optimize(trip, budget):
     remaining = trip.copy()      # work on a copy so the original trip is safe
     cut = []
     while calculate_total(remaining) > budget:
-        gap = calculate_total(remaining) - budget
+        # Round to cents: computers store 18.30 - 18 as 0.3000000000000007,
+        # which would make a $0.30 item look too small to close the gap
+        gap = round(calculate_total(remaining) - budget, 2)
         item = choose_cut(remaining, gap)
         if item is None:         # only meals and free items left
             break                # without this, the loop would never end
@@ -186,7 +196,7 @@ def plan_trip(city, days):
             print(f"\nPlaces in {area}:")
             labels = []
             for place in available:
-                labels.append(f"{place['name']} (${place['cost']}, {place['type']})")
+                labels.append(f"{place['name']} ({money(place['cost'])}, {place['type']})")
             index = choose_index("Place number: ", labels)
             chosen = available.pop(index)   # pop removes it so it can't be picked twice today
             entry = chosen.copy()           # copy so we never change the dataset itself
@@ -199,7 +209,7 @@ def show_trip(city, trip):
     """Print the whole itinerary."""
     print(f"\nYour {city} trip:")
     for item in trip:
-        print(f"Day {item['day']}: {item['name']} ({item['type']}) - ${item['cost']}")
+        print(f"Day {item['day']}: {item['name']} ({item['type']}) - {money(item['cost'])}")
 
 
 def show_optimizer_result(trip, budget):
@@ -210,13 +220,13 @@ def show_optimizer_result(trip, budget):
         return
     print("\nTo fit your budget, I'd cut:")
     for item in cut:
-        print(f"- Day {item['day']}: {item['name']} (${item['cost']})")
+        print(f"- Day {item['day']}: {item['name']} ({money(item['cost'])})")
     new_total = calculate_total(remaining)
-    print(f"New total: ${new_total}")
+    print(f"New total: {money(new_total)}")
     if new_total <= budget:
         print("That fits your budget!")
     else:
-        print(f"Still over by ${new_total - budget}. Only meals and free places are left.")
+        print(f"Still over by {money(new_total - budget)}. Only meals and free places are left.")
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +257,7 @@ def main():
         print("\nCities that fit your budget (rough estimates):")
         labels = []
         for city_name, cost in fits:
-            labels.append(f"{city_name} (about ${round(cost)})")
+            labels.append(f"{city_name} (about {money(round(cost))})")
         city = fits[choose_index("City number: ", labels)][0]
 
     # From here on, both modes work the same way
@@ -255,7 +265,7 @@ def main():
     show_trip(city, trip)
 
     total = calculate_total(trip)
-    print(f"\nTotal cost: ${total}")
+    print(f"\nTotal cost: {money(total)}")
     print(check_budget(total, budget))
 
     if total > budget:

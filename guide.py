@@ -559,8 +559,9 @@ def add_costs(listings, country_code):
     for place in listings:
         cost = None if place["type"] == "shopping" else parse_price(place["price"], country_code)
         if place["type"] == "food" and cost == 0:
-            cost = None   # a meal is never free ("free wifi" isn't a price)
+            cost = None   # a meal is never free, so a $0 here means the price wasn't usable
         place["cost"] = cost if cost is not None else estimate_cost(place["type"], country_code)
+        place["estimated"] = cost is None   # True = a rough guess, which the AI may improve
 
 
 def group_by_location(listings, city):
@@ -679,7 +680,8 @@ def build_areas(raw_areas, code, used):
         places = []
         for place in pick_for_area([p for p in area_listings if simple_name(p["name"]) not in used], code):
             used.add(simple_name(place["name"]))
-            places.append({"name": place["name"], "cost": place["cost"], "type": place["type"], "about": place["about"]})
+            places.append({"name": place["name"], "cost": place["cost"], "type": place["type"],
+                           "about": place["about"], "estimated": place["estimated"]})
         if any(p["type"] == "sightseeing" for p in places):
             areas[area_name] = places
         if len(areas) == MAX_AREAS:
@@ -739,7 +741,7 @@ def find_city(query):
         if sight_count(extras) >= 2:
             add_costs(extras, code)
             areas["More to see nearby"] = [{"name": p["name"], "cost": p["cost"], "type": p["type"],
-                                            "about": p["about"]} for p in extras]
+                                            "about": p["about"], "estimated": p["estimated"]} for p in extras]
     else:
         # No travel guide: build areas from what's around the place,
         # starting with the place itself

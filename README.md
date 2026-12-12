@@ -52,6 +52,112 @@ Then open http://localhost:5000. Opening `website/index.html` directly will not
 work, because the page gets its data from the server. You need an internet
 connection to look up new places.
 
+## AI features (optional)
+
+With an NVIDIA API key (from build.nvidia.com), three extra features switch on:
+
+- **Better places and prices:** the AI writes short descriptions where a place
+  has none, improves rough price guesses (shown with "≈") and adds travel tips.
+  Prices the travel guide states itself are never replaced.
+- **Plan my days with AI:** pick your interests and the AI chooses an area and
+  two places for each day, only from the real places the planner found.
+- **Ask about a place:** short answers to travel questions about the destination.
+
+It uses the Llama 3.3 70B model through NVIDIA's API. AI answers can be wrong,
+and the website says so wherever they appear.
+
+**On your computer:** run `start.bat` once. It makes a private file called
+`.env`. Open it in Notepad, paste your key after `NVIDIA_API_KEY=`, save, and
+start `start.bat` again. The black window then says "AI features: on".
+
+**Online (Render):** never upload `.env`. Instead, in Render open your
+**driftwise** service → **Environment** → **Add Environment Variable**, name it
+`NVIDIA_API_KEY`, paste the key as the value and save. Render restarts the site
+with the AI switched on.
+
+To protect your credits, each visitor can make 20 AI requests an hour, and the
+whole site 300 a day. Change these with the `AI_PER_VISITOR_PER_HOUR` and
+`AI_PER_DAY_TOTAL` environment variables.
+
+## Reviews
+
+The **Reviews** page (`/reviews`) lets visitors leave a 1 to 5 star rating and a
+short review. **Every review waits for your approval** before it appears, so
+spam or rude posts never show under your name. There's also a hidden bot trap
+and a limit of 3 reviews per visitor per hour.
+
+Render wipes saved files whenever the site restarts, so online the reviews live
+in a free **Supabase** database:
+
+1. Make a free account at https://supabase.com and create a project (any name;
+   pick the region closest to you).
+2. Open **SQL Editor**, paste this, and click **Run**:
+
+   ```sql
+   create table public.reviews (
+     id bigint generated always as identity primary key,
+     created_at timestamptz not null default now(),
+     name text not null default '',
+     rating smallint not null check (rating between 1 and 5),
+     text text not null check (char_length(text) between 10 and 600),
+     place text not null default '',
+     approved boolean not null default false
+   );
+   alter table public.reviews enable row level security;
+   ```
+
+   Row level security with no rules means nobody can read or write the table
+   from a browser; only your server's secret key can.
+3. Open **Project Settings → API Keys**. Copy the **Project URL** and a
+   **secret key** (starts with `sb_secret_`). Never put the secret key in a page
+   or on GitHub.
+4. In Render: **driftwise → Environment**, add `SUPABASE_URL` (the project URL)
+   and `SUPABASE_SECRET_KEY` (the secret key), and save.
+
+**To approve a review:** in Supabase open **Table Editor → reviews**, tick the
+`approved` box on the row and save. It shows on the site within a minute. To
+remove spam, delete the row.
+
+On your computer, without Supabase settings, reviews are saved in
+`reviews.json`: change `"approved": false` to `true` to approve one.
+
+Supabase pauses free projects after a week without activity. Point your uptime
+checker (below) at `https://YOUR-SITE.onrender.com/api/reviews`, which also keeps
+the database active.
+
+## How many people use it (visitor numbers)
+
+The site counts visits with **GoatCounter**: free for personal sites, no ads, and
+it stores totals rather than anything that identifies a person.
+
+1. Sign up at https://www.goatcounter.com and choose a **code**, for example
+   `driftwise`. Your dashboard is then `https://driftwise.goatcounter.com`.
+2. In Render: **driftwise → Environment**, add `GOATCOUNTER_CODE` with your code
+   (just `driftwise`, not the whole address) and save.
+
+The dashboard shows **visitors per day, page views, where people came from**
+(Instagram, WhatsApp, Reddit, Google…), countries, browsers and screen sizes.
+It also counts what people **do**, under these names:
+
+| Event | Counted when |
+| --- | --- |
+| `place-searched: Tokyo` | someone loads a place |
+| `trip-planned: Tokyo` | someone picks their first place for a destination |
+| `ai-plan-made` | "Plan my days with AI" works |
+| `ai-question-asked` | someone asks the AI a question |
+| `budget-ideas-shown` | someone uses "Suggest cities worldwide" |
+| `itinerary-copied` / `itinerary-printed` | someone takes the plan with them |
+| `review-sent` | someone sends a review |
+
+Some ad blockers block GoatCounter, so the real numbers are a bit higher than it
+shows. Render's **Metrics** tab shows raw requests too, but those include bots
+and uptime checks, so use GoatCounter for people.
+
+**Keep the site awake (and Supabase active):** make a free account at
+https://uptimerobot.com, add an HTTP monitor for
+`https://YOUR-SITE.onrender.com/api/reviews`, every 5 minutes. Exclude its visits
+from GoatCounter automatically: they don't load the page, so they're never counted.
+
 ## Put it online (free)
 
 This makes the website available to anyone at an address like
@@ -136,6 +242,10 @@ say it's busy, and waiting a minute fixes it.
 | `planner.py` | The terminal version of the planner. |
 | `server.py` | Runs the website. |
 | `guide.py` | Finds places anywhere (Wikivoyage, Wikipedia, OpenStreetMap) and converts prices to dollars. |
+| `ai.py` | The optional AI features (NVIDIA API). |
+| `reviews.py` | Stores and checks reviews (Supabase online, `reviews.json` on your computer). |
+| `website/reviews.html`, `website/reviews.js` | The reviews page. |
+| `.env.example` | Template for your private `.env` file with the AI key. Never upload `.env`. |
 | `website/index.html` | The web page. |
 | `website/styles.css` | How the page looks. |
 | `website/script.js` | The planner, budget optimizer and itinerary. |

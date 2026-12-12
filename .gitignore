@@ -1,5 +1,14 @@
+# Your secret API key: never upload this
+.env
+
 # Places looked up from the travel guide (recreated automatically)
 city_cache.json
+
+# Reviews saved while testing on your computer (online they live in Supabase)
+reviews.json
+
+# The design before the redesign (kept on your computer only)
+backup/
 
 # Python
 __pycache__/

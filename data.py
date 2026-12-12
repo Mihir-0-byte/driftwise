@@ -19,7 +19,11 @@ places = {
             {"name": "FC Road street shopping", "cost": 12, "type": "shopping"},
         ],
         "Old Pune": [
-            {"name": "Shaniwar Wada", "cost": 1, "type": "sightseeing"},
+            # Checked myself on 2026-10-26: Indians pay ₹20–25, foreigners ₹250.
+            # The site prices everything in dollars for visitors from anywhere,
+            # so the cost uses the foreigner price (₹250, about $3).
+            {"name": "Shaniwar Wada", "cost": 3, "type": "sightseeing",
+             "about": "Peshwa-era fort palace. Entry: ₹20–25 for Indian citizens, ₹250 (about $3) for foreign visitors."},
             {"name": "Kasba Peth street food", "cost": 2, "type": "food"},
         ],
         "Koregaon Park": [
