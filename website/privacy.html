@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Privacy: Driftwise</title>
+  <meta name="description" content="What Driftwise collects, what it doesn't, and who else receives data when you use it.">
+  <meta name="theme-color" content="#0b1116">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geologica:wght,CRSV,SHRP@200..500,0,0..100&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <!-- analytics -->
+</head>
+<body>
+  <header class="nav" id="top">
+    <div class="container nav-inner">
+      <a href="/" class="logo" aria-label="Driftwise home">
+        <span class="logo-mark" aria-hidden="true"></span>Driftwise
+      </a>
+      <button class="nav-toggle" aria-label="Toggle menu" aria-expanded="false" aria-controls="nav-links">
+        <span></span><span></span>
+      </button>
+      <nav class="nav-links" id="nav-links">
+        <a href="/#planner">Planner</a>
+        <a href="/#how">How it works</a>
+        <a href="/reviews">Reviews</a>
+        <a href="/#faq">FAQ</a>
+        <a href="/#planner" class="btn btn-small btn-primary">Plan a trip</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="section container prose">
+      <h1>Privacy</h1>
+      <p class="lead">Driftwise has no accounts, no ads, and sets no cookies of its own. It doesn't sell or share data for advertising.</p>
+      <p class="hint">Last updated 12 December 2026.</p>
+
+      <h2>Visit counts</h2>
+      <p>We count visits with GoatCounter to see how many people use the site and which features they use, like how many trips are planned. GoatCounter keeps totals: the pages visited, the site a visitor came from, the browser, the country and the screen size. According to GoatCounter, it doesn't store IP addresses or anything that identifies a person.</p>
+
+      <h2>Places you search</h2>
+      <p>When you search a place, our server asks Wikivoyage, Wikipedia and OpenStreetMap for places there. They receive the place name, not who searched. The places found are saved so the next search for the same place is quicker; who searched is not saved.</p>
+
+      <h2>The AI features</h2>
+      <p>When you use "Plan my days with AI" or ask a question, the destination, your plan and your question are sent to NVIDIA's AI service to write the answer. Please don't type personal details into questions.</p>
+
+      <h2>Reviews</h2>
+      <p>A review keeps its rating, its text, and the name and place you choose to add. Reviews are stored in a Supabase database and shown publicly once approved. We may decline or remove any review. To have yours removed, <a href="https://github.com/Mihir-0-byte/driftwise/issues" target="_blank" rel="noopener">open an issue on GitHub</a> with the text of the review.</p>
+
+      <h2>Limits that use your IP address</h2>
+      <p>To stop the AI and the reviews being misused, the server remembers your IP address in its memory for up to an hour, to count how often it's used. It isn't written to a file, and it's forgotten when the server restarts.</p>
+
+      <h2>Other services the page loads</h2>
+      <p>Like most websites, using Driftwise means some services receive your IP address in the normal course of sending you files: Render, which hosts the site and keeps standard request logs; Google Fonts, for the typeface; cdnjs, for the 3D library; and jsDelivr, for the map of the Earth behind the globe. Each has its own privacy policy.</p>
+
+      <h2>Questions</h2>
+      <p>Ask anything about this page by <a href="https://github.com/Mihir-0-byte/driftwise/issues" target="_blank" rel="noopener">opening an issue on GitHub</a>.</p>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <a href="/" class="logo"><span class="logo-mark" aria-hidden="true"></span>Driftwise</a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/#planner">Planner</a>
+        <a href="/reviews">Reviews</a>
+        <a href="/privacy" aria-current="page">Privacy</a>
+        <a href="https://github.com/Mihir-0-byte/driftwise" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <p class="footer-copy">© <span id="year"></span> Driftwise</p>
+    </div>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+    const toggle = document.querySelector(".nav-toggle");
+    const links = document.getElementById("nav-links");
+    toggle.addEventListener("click", () => {
+      const open = links.classList.toggle("open");
+      toggle.setAttribute("aria-expanded", String(open));
+    });
+  </script>
+</body>
+</html>

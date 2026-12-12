@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reviews: Driftwise</title>
+  <meta name="description" content="What travellers say about Driftwise, the free travel planner, and a place to leave your own review.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Driftwise">
+  <meta property="og:title" content="Driftwise reviews">
+  <meta property="og:description" content="What travellers say about Driftwise, the free travel planner.">
+  <meta name="theme-color" content="#0b1116">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geologica:wght,CRSV,SHRP@200..500,0,0..100&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <!-- analytics -->
+</head>
+<body>
+  <header class="nav" id="top">
+    <div class="container nav-inner">
+      <a href="/" class="logo" aria-label="Driftwise home">
+        <span class="logo-mark" aria-hidden="true"></span>Driftwise
+      </a>
+      <button class="nav-toggle" aria-label="Toggle menu" aria-expanded="false" aria-controls="nav-links">
+        <span></span><span></span>
+      </button>
+      <nav class="nav-links" id="nav-links">
+        <a href="/#planner">Planner</a>
+        <a href="/#how">How it works</a>
+        <a href="/reviews" aria-current="page">Reviews</a>
+        <a href="/#faq">FAQ</a>
+        <a href="/#planner" class="btn btn-small btn-primary">Plan a trip</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="section container reviews-section">
+      <div class="reviews-layout">
+        <div class="reviews-head">
+          <h1>What travellers say</h1>
+          <div class="reviews-score" id="reviews-score" hidden>
+            <p class="num reviews-average" id="reviews-average"></p>
+            <p class="reviews-count" id="reviews-count"></p>
+          </div>
+          <a href="#write" class="btn btn-line">Write a review</a>
+        </div>
+
+        <div class="reviews-list" id="reviews-list" aria-live="polite">
+          <p class="hint">Loading reviews…</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section container" id="write">
+      <div class="review-form-layout">
+        <div class="section-head">
+          <h2>Leave a review</h2>
+          <p class="section-sub">Planned a trip with Driftwise? Say how it went. Reviews appear once they're approved, usually within a day.</p>
+        </div>
+
+        <form class="review-form" id="review-form" novalidate>
+          <fieldset class="field">
+            <legend>Your rating</legend>
+            <div class="star-picks">
+              <label><input type="radio" name="rating" value="1"><span>1 star</span></label>
+              <label><input type="radio" name="rating" value="2"><span>2 stars</span></label>
+              <label><input type="radio" name="rating" value="3"><span>3 stars</span></label>
+              <label><input type="radio" name="rating" value="4"><span>4 stars</span></label>
+              <label><input type="radio" name="rating" value="5"><span>5 stars</span></label>
+            </div>
+          </fieldset>
+
+          <div class="field">
+            <label for="review-text">Your review</label>
+            <textarea id="review-text" name="text" rows="5" maxlength="600" placeholder="What did you plan, and what worked or didn't?"></textarea>
+          </div>
+
+          <div class="field-pair">
+            <div class="field">
+              <label for="review-name">Your name (optional)</label>
+              <input type="text" id="review-name" name="name" maxlength="40" autocomplete="given-name">
+            </div>
+            <div class="field">
+              <label for="review-place">Where you planned (optional)</label>
+              <input type="text" id="review-place" name="place" maxlength="60" placeholder="Goa">
+            </div>
+          </div>
+
+          <!-- Left empty by people; bots fill it in -->
+          <div class="trap" aria-hidden="true">
+            <label for="review-website">Leave this empty</label>
+            <input type="text" id="review-website" name="website" tabindex="-1" autocomplete="off">
+          </div>
+
+          <button type="submit" class="btn btn-primary" id="review-send">Send review</button>
+          <p class="hint status-line" id="review-status" role="status"></p>
+          <p class="hint">Please don't include personal details like phone numbers. Reviews are public once approved. See <a href="/privacy">Privacy</a>.</p>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <a href="/" class="logo"><span class="logo-mark" aria-hidden="true"></span>Driftwise</a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/#planner">Planner</a>
+        <a href="/reviews">Reviews</a>
+        <a href="/#faq">FAQ</a>
+        <a href="/privacy">Privacy</a>
+        <a href="https://github.com/Mihir-0-byte/driftwise" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <p class="footer-copy">© <span id="year"></span> Driftwise. Visits are counted anonymously with GoatCounter.</p>
+    </div>
+  </footer>
+
+  <script src="reviews.js"></script>
+</body>
+</html>

@@ -5,8 +5,24 @@ document.documentElement.classList.add("js");
 const PLACES_PER_DAY = 2;
 const MAX_DAYS = 7;
 
-// All prices are in US dollars
-const money = (n) => "$" + Math.round(n).toLocaleString("en-US");
+// All prices are in US dollars. Whole amounts show as "$12"; anything with
+// cents (like a ₹25 ticket, about $0.30) shows as "$0.30" so it doesn't look free.
+// Count an action in GoatCounter (if it's switched on and not blocked by an
+// ad blocker), so the dashboard shows how people actually use the planner
+function track(name) {
+  try {
+    if (window.goatcounter && window.goatcounter.count) window.goatcounter.count({ path: name, title: name, event: true });
+  } catch (err) {
+    // counting must never break the planner
+  }
+}
+
+function money(n) {
+  const cents = Math.round(n * 100) / 100;
+  return Number.isInteger(cents)
+    ? "$" + cents.toLocaleString("en-US")
+    : "$" + cents.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
 const dayText = (n) => `${n} day${n === 1 ? "" : "s"}`;
 
 // ---------------------------------------------------------------------------
@@ -14,7 +30,8 @@ const dayText = (n) => `${n} day${n === 1 ? "" : "s"}`;
 // ---------------------------------------------------------------------------
 
 function calculateTotal(items) {
-  return items.reduce((sum, item) => sum + item.cost, 0);
+  const total = items.reduce((sum, item) => sum + item.cost, 0);
+  return Math.round(total * 100) / 100;   // to cents, no 18.299999999
 }
 
 function checkBudget(total, budget) {
@@ -39,7 +56,10 @@ function optimize(items, budget) {
   const remaining = items.slice();
   const cut = [];
   while (calculateTotal(remaining) > budget) {
-    const item = pickCut(remaining, calculateTotal(remaining) - budget);
+    // Round to cents: computers store 18.30 - 18 as 0.3000000000000007,
+    // which would make a $0.30 item look too small to close the gap
+    const gap = Math.round((calculateTotal(remaining) - budget) * 100) / 100;
+    const item = pickCut(remaining, gap);
     if (!item) break; // only meals and free places left
     remaining.splice(remaining.indexOf(item), 1);
     cut.push(item);
@@ -77,6 +97,7 @@ const state = {
   busy: false, // true while waiting for the server
 };
 let fits = []; // loaded cities that fit the budget: [city, estimated cost]
+const tripsCounted = new Set(); // destinations already counted as a planned trip this visit
 
 const areasOf = (city) => Object.keys(PLACES[city]);
 
@@ -179,10 +200,12 @@ async function loadCity(query, statusNode) {
   try {
     const data = await postJSON("/api/places", { city: query });
     PLACES[data.city] = data.areas;
-    CITY_INFO[data.city] = { country: data.country, tips: data.tips || [], source: data.source };
+    const usedAI = Boolean(data.tips_ai) || Object.values(data.areas).flat().some((p) => p.ai);
+    CITY_INFO[data.city] = { country: data.country, tips: data.tips || [], source: data.source, ai: usedAI };
     if (window.driftGlobe) window.driftGlobe.addCity(data.city, data.lat, data.lon);
     const count = Object.values(data.areas).flat().length;
     setStatus(statusNode, `Found ${count} places in ${data.city}, ${data.country}.`);
+    track(`place-searched: ${data.city}`);
     return data.city;
   } catch (err) {
     setStatus(statusNode, err.message, true);
@@ -297,7 +320,9 @@ function renderDays() {
       button.disabled = otherDay >= 0 || dayFull;
 
       const meta = el("span", "place-meta");
-      meta.append(el("span", `tag tag-${place.type}`, place.type), el("span", null, place.cost ? money(place.cost) : "Free"));
+      // "≈" marks a price that is an estimate (a rough guess or the AI's), not the guide's own
+      const price = place.cost ? (place.estimated || place.ai ? "≈ " : "") + money(place.cost) : "Free";
+      meta.append(el("span", `tag tag-${place.type}`, place.type), el("span", null, price));
       button.append(el("span", "place-name", place.name), meta);
       if (otherDay >= 0) button.append(el("span", "place-note", `Already on Day ${otherDay + 1}`));
       grid.append(button);
@@ -323,7 +348,7 @@ function renderSummary() {
 
   const top = el("div", "summary-top");
   const totalBox = el("div");
-  totalBox.append(el("p", "summary-label", t > 1 ? `Trip total · ${t} travellers` : "Trip total"), el("p", "summary-total", money(total)));
+  totalBox.append(el("p", "summary-label", t > 1 ? `Trip total for ${t} travellers` : "Trip total"), el("p", "summary-total", money(total)));
   if (t > 1) totalBox.append(el("p", "hint", `${money(total / t)} per person`));
   const budgetBox = el("div", "summary-right");
   budgetBox.append(el("p", "summary-label", "Budget"), el("p", "summary-budget", money(state.budget)));
@@ -334,7 +359,13 @@ function renderSummary() {
   fill.style.width = `${state.budget > 0 ? Math.min(total / state.budget, 1) * 100 : 100}%`;
   bar.append(fill);
 
-  summary.append(top, bar, el("p", "status " + (over ? "over" : "ok"), checkBudget(total, state.budget)));
+  summary.append(
+    top,
+    bar,
+    el("p", "status " + (over ? "over" : "ok"), checkBudget(total, state.budget)),
+    // Say plainly what the total leaves out, so "within budget" isn't misread
+    el("p", "hint", `This total covers places and meals only. Hotels and travel to ${state.city} aren't included.`)
+  );
 
   if (over) {
     // Costs are per person, so compare them with each person's share of the budget
@@ -397,7 +428,8 @@ function buildItinerary(items) {
     const isFirst = i === 0;
     const isLast = i === state.days - 1 && state.days > 1;
     const picks = items.filter((item) => item.day === i + 1);
-    const title = [isFirst && `Arrive in ${city}`, day.area, isLast && "Departure"].filter(Boolean).join(" · ");
+    // Arrival and departure are said in the day's own sentences (intro, outro)
+    const title = day.area;
 
     let intro;
     if (!picks.length) intro = `Day at leisure. Explore ${day.area} at your own pace.`;
@@ -435,6 +467,7 @@ function buildItinerary(items) {
     "Prices are per-person estimates in US dollars and can change. Check them before you go.",
     "Opening days and times vary. Check each place before you visit.",
   ];
+  if (info.ai) notes.push("Some descriptions, prices and tips were written by AI and may be wrong.");
 
   return {
     title: `${city} Tour Package`,
@@ -473,7 +506,7 @@ function itineraryAsText(trip) {
   });
   lines.push("", "INCLUSIONS", ...trip.inclusions.map((x) => `- ${x}`));
   lines.push("", "EXCLUSIONS", ...trip.exclusions.map((x) => `- ${x}`));
-  lines.push("", "PACKAGE COST", `Per person: ${money(trip.perPerson)}`, `Total for ${trip.travellers}: ${money(trip.total)}`, trip.budgetLine);
+  lines.push("", "COST OF PLACES AND MEALS", `Per person: ${money(trip.perPerson)}`, `Total for ${trip.travellers}: ${money(trip.total)}`, trip.budgetLine, "Hotels and travel are not included.");
   if (trip.tips.length) lines.push("", "GOOD TO KNOW", ...trip.tips.map((x) => `- ${x}`));
   lines.push("", "PLEASE NOTE", ...trip.notes.map((x) => `- ${x}`));
   if (trip.source) lines.push("", `Places, descriptions and tips: ${trip.source.name} (${trip.source.url})`);
@@ -499,7 +532,7 @@ function renderItinerary() {
 
   const header = el("header", "it-header");
   const titleWrap = el("div");
-  titleWrap.append(el("p", "it-kicker", "Your itinerary"), el("h3", "it-title", trip.title));
+  titleWrap.append(el("h3", "it-title", trip.title));
   const facts = el("ul", "it-facts");
   [trip.place, trip.duration, trip.travellers].forEach((fact) => facts.append(el("li", null, fact)));
   titleWrap.append(facts, el("p", "it-prepared", `Prepared on ${trip.prepared}`));
@@ -511,6 +544,7 @@ function renderItinerary() {
     try {
       await navigator.clipboard.writeText(itineraryAsText(trip));
       copy.textContent = "Copied";
+      track("itinerary-copied");
     } catch {
       copy.textContent = "Copy failed";
     }
@@ -518,7 +552,10 @@ function renderItinerary() {
   });
   const print = el("button", "copy-btn", "Print / Save PDF");
   print.type = "button";
-  print.addEventListener("click", () => window.print());
+  print.addEventListener("click", () => {
+    track("itinerary-printed");
+    window.print();
+  });
   actions.append(copy, print);
   header.append(titleWrap, actions);
   itineraryEl.append(header);
@@ -550,13 +587,13 @@ function renderItinerary() {
   itineraryEl.append(incEx);
 
   const cost = el("section", "it-section it-cost");
-  cost.append(el("h4", "it-heading", "Package cost"));
+  cost.append(el("h4", "it-heading", "Cost of places and meals"));
   const table = el("dl", "it-cost-table");
   [
     ["Per person", money(trip.perPerson)],
     [`Total for ${trip.travellers}`, money(trip.total)],
   ].forEach(([label, value]) => table.append(el("dt", null, label), el("dd", null, value)));
-  cost.append(table, el("p", "it-budget-line", trip.budgetLine));
+  cost.append(table, el("p", "it-budget-line", trip.budgetLine), el("p", "hint", "Hotels and travel are not included."));
   itineraryEl.append(cost);
 
   if (trip.tips.length) itineraryEl.append(listSection("Good to know", trip.tips, "it-list"));
@@ -601,8 +638,104 @@ function update() {
   renderDays();
   renderSummary();
   renderItinerary();
+  renderAsk();
   syncGlobe();
 }
+
+// ---------------------------------------------------------------------------
+// The AI features (shown only when the server has an AI key)
+// ---------------------------------------------------------------------------
+
+const aiPlan = document.getElementById("ai-plan");
+const aiPlanGo = document.getElementById("ai-plan-go");
+const aiPlanStatus = document.getElementById("ai-plan-status");
+const askBox = document.getElementById("ask");
+const askTitle = document.getElementById("ask-title");
+const askInput = document.getElementById("ask-input");
+const askGo = document.getElementById("ask-go");
+const askAnswer = document.getElementById("ask-answer");
+let aiOn = false;
+let askCity = null;
+
+function renderAsk() {
+  askBox.hidden = !aiOn;
+  askTitle.textContent = `Ask about ${state.city}`;
+  if (askCity !== state.city) {
+    askAnswer.textContent = "";   // a new place: clear the last answer
+    askCity = state.city;
+  }
+}
+
+function planSummary() {
+  return state.plan
+    .map((day, i) => `Day ${i + 1} in ${day.area}: ${day.picks.join(", ") || "nothing yet"}`)
+    .join("; ");
+}
+
+async function planWithAI() {
+  if (state.busy) return;
+  const interests = [...document.querySelectorAll('input[name="interest"]:checked')].map((box) => box.value);
+  aiPlanGo.disabled = true;
+  setStatus(aiPlanStatus, `Planning ${dayText(state.days)} in ${state.city}… this can take up to 30 seconds.`);
+  try {
+    const data = await postJSON("/api/autoplan", {
+      city: state.city,
+      days: state.days,
+      budget_per_person: Math.floor((state.budget / state.travellers) * 100) / 100,
+      interests,
+      areas: PLACES[state.city],
+    });
+    state.plan = data.days.map((day) => {
+      const known = (PLACES[state.city][day.area] || []).map((p) => p.name);
+      return { area: day.area, picks: day.places.filter((name) => known.includes(name)).slice(0, PLACES_PER_DAY) };
+    });
+    resizePlan();
+    update();
+    setStatus(aiPlanStatus, data.why ? `Done. ${data.why}` : "Done. Change any day you like.");
+    track("ai-plan-made");
+  } catch (err) {
+    setStatus(aiPlanStatus, err.message, true);
+  } finally {
+    aiPlanGo.disabled = false;
+  }
+}
+
+async function askAI() {
+  const question = askInput.value.trim();
+  if (question.length < 3 || askGo.disabled) return;
+  askGo.disabled = true;
+  askAnswer.classList.remove("error");
+  askAnswer.textContent = "Thinking…";
+  try {
+    const info = CITY_INFO[state.city] || {};
+    const data = await postJSON("/api/ask", { city: state.city, country: info.country || "", question, plan: planSummary() });
+    askAnswer.textContent = data.answer;
+    track("ai-question-asked");
+  } catch (err) {
+    askAnswer.textContent = err.message;
+    askAnswer.classList.add("error");
+  } finally {
+    askGo.disabled = false;
+  }
+}
+
+aiPlanGo.addEventListener("click", planWithAI);
+askGo.addEventListener("click", askAI);
+askInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    askAI();
+  }
+});
+
+fetch("/api/status")
+  .then((response) => response.json())
+  .then((data) => {
+    aiOn = Boolean(data.ai);
+    aiPlan.hidden = !aiOn;
+    renderAsk();
+  })
+  .catch(() => {});
 
 // ---------------------------------------------------------------------------
 // Events
@@ -652,6 +785,7 @@ suggestBtn.addEventListener("click", async () => {
     const perPerson = Math.floor(state.budget / state.travellers);
     const data = await postJSON("/api/recommend", { budget: perPerson, days: state.days });
     state.suggestions = data.cities;
+    track("budget-ideas-shown");
     setStatus(
       suggestStatus,
       data.cities.length ? `${data.cities.length} ideas added. Pick one to load its places.` : "None of the popular cities fit that budget. Try a bigger budget or fewer days, or search any city above."
@@ -702,6 +836,11 @@ daysList.addEventListener("click", (event) => {
   const name = button.dataset.name;
   const day = state.plan[d];
   day.picks = day.picks.includes(name) ? day.picks.filter((n) => n !== name) : day.picks.concat(name);
+  // The first place picked for a destination counts as a trip being planned
+  if (!tripsCounted.has(state.city) && tripItems().length) {
+    tripsCounted.add(state.city);
+    track(`trip-planned: ${state.city}`);
+  }
   update();
   refocus(`.place[data-day="${d}"][data-name="${CSS.escape(name)}"]`);
 });
@@ -796,24 +935,6 @@ if ("IntersectionObserver" in window) {
   revealEls.forEach((node) => observer.observe(node));
 } else {
   revealEls.forEach((node) => node.classList.add("in"));
-}
-
-// 3D tilt on cards (pointer devices only)
-const canTilt =
-  window.matchMedia("(hover: hover)").matches && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-if (canTilt) {
-  document.querySelectorAll(".step, .feature, .plan").forEach((card) => {
-    card.addEventListener("pointermove", (event) => {
-      const box = card.getBoundingClientRect();
-      const x = (event.clientX - box.left) / box.width - 0.5;
-      const y = (event.clientY - box.top) / box.height - 0.5;
-      card.style.transform = `perspective(900px) rotateX(${(-y * 10).toFixed(2)}deg) rotateY(${(x * 12).toFixed(2)}deg) translateY(-6px)`;
-    });
-    card.addEventListener("pointerleave", () => {
-      card.style.transform = "";
-    });
-  });
 }
 
 document.getElementById("year").textContent = new Date().getFullYear();

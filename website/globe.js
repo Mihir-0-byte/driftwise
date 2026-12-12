@@ -1,6 +1,11 @@
-// Interactive 3D globe for the hero.
+// Interactive 3D globe for the hero, drawn as a point cloud of the Earth:
+// tens of thousands of points sampled from a map of the planet, land bright
+// and sea faint, with a sweep of light that passes through every few seconds.
+// Destinations are lime points; the chosen one carries a callout with its
+// real coordinates that follows it as the globe turns.
+//
 // Exposes window.driftGlobe.focus(cityKey) and window.driftGlobe.addCity(cityKey, lat, lon).
-// If three.js or WebGL is unavailable, the CSS fallback sphere stays visible.
+// If three.js or WebGL is unavailable, the CSS fallback in styles.css stays visible.
 (function () {
   const mount = document.getElementById("globe");
   if (!mount || !window.THREE) return;
@@ -22,9 +27,8 @@
     Rome: { lat: 41.903, lon: 12.496 },
     Bangkok: { lat: 13.756, lon: 100.502 },
   };
-  const EARTH_TEXTURE = "https://cdn.jsdelivr.net/gh/mrdoob/three.js@r128/examples/textures/planets/earth_atmos_2048.jpg";
-  const PIN_COLOR = 0xff5a3c;
-  const PIN_ACTIVE_COLOR = 0xffc145;
+  // Only used to tell land from sea; the map itself is never shown.
+  const EARTH_MAP = "https://cdn.jsdelivr.net/gh/mrdoob/three.js@r128/examples/textures/planets/earth_atmos_2048.jpg";
 
   let renderer;
   try {
@@ -32,89 +36,36 @@
   } catch (err) {
     return;
   }
+
+  // Colours come from the design tokens in styles.css (--point-lo, --point-mid,
+  // --point-hi, --color-accent), read back through a 1px canvas so the page's
+  // palette lives in one place.
+  function tokenColour(name) {
+    const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    const pixel = document.createElement("canvas").getContext("2d");
+    pixel.fillStyle = value || "gray";
+    pixel.fillRect(0, 0, 1, 1);
+    const [r, g, b] = pixel.getImageData(0, 0, 1, 1).data;
+    return new THREE.Color(r / 255, g / 255, b / 255);
+  }
+  const COLOURS = {
+    lo: tokenColour("--point-lo"),
+    mid: tokenColour("--point-mid"),
+    hi: tokenColour("--point-hi"),
+    found: tokenColour("--color-accent"),
+  };
+
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.outputEncoding = THREE.sRGBEncoding;
   mount.appendChild(renderer.domElement);
+  renderer.domElement.setAttribute("aria-hidden", "true");
   mount.classList.add("is-live");
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 100);
-  camera.position.z = 3.4;
-
-  scene.add(new THREE.AmbientLight(0xffffff, 0.8));
-  const sun = new THREE.DirectionalLight(0xffffff, 0.85);
-  sun.position.set(-2, 1.5, 3);
-  scene.add(sun);
+  const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 100);
+  camera.position.z = 3.6;
 
   const globe = new THREE.Group();
   scene.add(globe);
-
-  // The satellite map has near-black oceans. Repaint them sky blue and lift the land
-  // so the globe suits a light page. Returns null if the canvas can't be read.
-  function brighten(image) {
-    try {
-      const canvas = document.createElement("canvas");
-      canvas.width = image.width;
-      canvas.height = image.height;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(image, 0, 0);
-      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const d = pixels.data;
-      for (let i = 0; i < d.length; i += 4) {
-        const r = d[i], g = d[i + 1], b = d[i + 2];
-        if (b > r + 20 && b > g + 8) {
-          const depth = 0.85 + (b / 255) * 0.4;
-          d[i] = Math.min(255, 70 * depth);
-          d[i + 1] = Math.min(255, 172 * depth);
-          d[i + 2] = Math.min(255, 238 * depth);
-        } else {
-          d[i] = Math.min(255, r * 1.4 + 18);
-          d[i + 1] = Math.min(255, g * 1.4 + 18);
-          d[i + 2] = Math.min(255, b * 1.4 + 18);
-        }
-      }
-      ctx.putImageData(pixels, 0, 0);
-      return new THREE.CanvasTexture(canvas);
-    } catch (err) {
-      return null;
-    }
-  }
-
-  const earthMaterial =new THREE.MeshPhongMaterial({ color: 0x3aa0e8, shininess: 14 });
-  globe.add(new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), earthMaterial));
-
-  new THREE.TextureLoader().load(
-    EARTH_TEXTURE,
-    (source) => {
-      const texture = brighten(source.image) || source;
-      texture.encoding = THREE.sRGBEncoding;
-      texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
-      earthMaterial.map = texture;
-      earthMaterial.color.set(0xffffff);
-      // Self-light the map a little so the oceans stay bright against the light page.
-      earthMaterial.emissive.set(0xffffff);
-      earthMaterial.emissiveMap = texture;
-      earthMaterial.emissiveIntensity = 0.35;
-      earthMaterial.needsUpdate = true;
-    },
-    undefined,
-    () => {
-      // No texture: draw a latitude/longitude grid so the sphere still reads as a globe.
-      const grid = new THREE.Mesh(
-        new THREE.SphereGeometry(1.002, 24, 16),
-        new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true, transparent: true, opacity: 0.35 })
-      );
-      globe.add(grid);
-    }
-  );
-
-  // Atmosphere rim
-  scene.add(
-    new THREE.Mesh(
-      new THREE.SphereGeometry(1.07, 48, 48),
-      new THREE.MeshBasicMaterial({ color: 0x7cc4ff, transparent: true, opacity: 0.22, side: THREE.BackSide })
-    )
-  );
 
   function toVector(lat, lon, radius) {
     const phi = ((90 - lat) * Math.PI) / 180;
@@ -126,32 +77,172 @@
     );
   }
 
-  const pins = {};
+  // ---------------------------------------------------------------------------
+  // The point cloud
+  // ---------------------------------------------------------------------------
 
-  // Pin a city on the globe. Built-in cities are pinned at start; cities the
-  // the travel guide finds are added later with their coordinates.
+  const small = window.matchMedia("(max-width: 720px)").matches;
+  const CANDIDATES = small ? 60000 : 120000; // evenly spread over the sphere
+
+  const pointMaterial = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uLo: { value: COLOURS.lo },
+      uMid: { value: COLOURS.mid },
+      uHi: { value: COLOURS.hi },
+      uSweep: { value: 5 }, // y of the sweep plane; far away = off
+      uSize: { value: small ? 1.5 : 1.7 },
+      uPixelRatio: { value: renderer.getPixelRatio() },
+    },
+    vertexShader: `
+      attribute float aLevel;
+      uniform float uSweep;
+      uniform float uSize;
+      uniform float uPixelRatio;
+      uniform vec3 uLo;
+      uniform vec3 uMid;
+      uniform vec3 uHi;
+      varying vec3 vColour;
+      varying float vAlpha;
+      void main() {
+        vec4 world = modelMatrix * vec4(position, 1.0);
+        vec4 view = viewMatrix * world;
+        // colour by "height": sea low, land mid to high
+        vec3 colour = aLevel < 0.5 ? mix(uLo, uMid, aLevel * 2.0) : mix(uMid, uHi, (aLevel - 0.5) * 2.0);
+        // the sweep plane lifts the points it passes toward white
+        float lift = 1.0 - smoothstep(0.0, 0.09, abs(world.y - uSweep));
+        vColour = mix(colour, uHi, lift * 0.9);
+        // soft depth fade: the far side of the globe recedes
+        float facing = dot(normalize(world.xyz), normalize(cameraPosition));
+        vAlpha = mix(0.12, 1.0, smoothstep(-0.35, 0.55, facing));
+        gl_PointSize = uSize * uPixelRatio * (3.6 / -view.z) * (0.7 + 0.6 * aLevel + lift * 0.6);
+        gl_Position = projectionMatrix * view;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColour;
+      varying float vAlpha;
+      void main() {
+        vec2 c = gl_PointCoord - 0.5;
+        if (dot(c, c) > 0.25) discard; // round points, hard edged: no glow
+        gl_FragColor = vec4(vColour, vAlpha);
+      }
+    `,
+  });
+
+  let cloud = null;
+
+  function buildCloud(isLand) {
+    // Fibonacci sphere: evenly spread candidate points, kept on land, thinned at sea
+    const positions = [];
+    const levels = [];
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < CANDIDATES; i++) {
+      const y = 1 - (2 * (i + 0.5)) / CANDIDATES;
+      const lat = (Math.asin(y) * 180) / Math.PI;
+      let lon = ((i * golden * 180) / Math.PI) % 360;
+      lon = lon > 180 ? lon - 360 : lon;
+      // A random but repeatable pick per point, so the thinning makes no stripes
+      const pick = (Math.sin(i * 12.9898) * 43758.5453) % 1;
+      const chance = pick < 0 ? pick + 1 : pick;
+      const sample = isLand(lat, lon);
+      if (sample === null) {
+        if (chance > 0.1) continue; // the sea is a faint sparse shell
+        levels.push(0.06);
+      } else {
+        if (chance > 0.55) continue; // land at about half the candidate density
+        levels.push(sample);
+      }
+      const v = toVector(lat, lon, 1);
+      positions.push(v.x, v.y, v.z);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("aLevel", new THREE.Float32BufferAttribute(levels, 1));
+    if (cloud) {
+      cloud.geometry.dispose();
+      cloud.geometry = geometry;
+    } else {
+      cloud = new THREE.Points(geometry, pointMaterial);
+      globe.add(cloud);
+    }
+  }
+
+  // Until the map arrives (or if it never does), a plain sphere of points
+  buildCloud(() => 0.3);
+
+  const image = new Image();
+  image.crossOrigin = "anonymous";
+  image.onload = () => {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(image, 0, 0);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      buildCloud((lat, lon) => {
+        const x = Math.min(canvas.width - 1, Math.floor(((lon + 180) / 360) * canvas.width));
+        const y = Math.min(canvas.height - 1, Math.floor(((90 - lat) / 180) * canvas.height));
+        const i = (y * canvas.width + x) * 4;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if (b > r + 20 && b > g + 8) return null; // sea
+        const brightness = (r + g + b) / 765; // deserts and ice bright, forests dark
+        return 0.32 + Math.min(1, brightness * 1.3) * 0.5;
+      });
+    } catch (err) {
+      // The map could not be read; the plain sphere stays
+    }
+  };
+  image.src = EARTH_MAP;
+
+  // ---------------------------------------------------------------------------
+  // Destinations: lime points, and a callout on the chosen one
+  // ---------------------------------------------------------------------------
+
+  const pins = {};
+  const pinMaterial = new THREE.PointsMaterial({ color: COLOURS.found, size: small ? 0.05 : 0.045, sizeAttenuation: true });
+  const activeMaterial = new THREE.PointsMaterial({ color: COLOURS.found, size: small ? 0.09 : 0.08, sizeAttenuation: true });
+
   function addCity(key, lat, lon) {
     if (pins[key] || !Number.isFinite(lat) || !Number.isFinite(lon)) return;
     CITY_COORDS[key] = { lat, lon };
-    const core = new THREE.Mesh(new THREE.SphereGeometry(0.028, 16, 16), new THREE.MeshBasicMaterial({ color: PIN_COLOR }));
-    const halo = new THREE.Mesh(
-      new THREE.SphereGeometry(0.028, 16, 16),
-      new THREE.MeshBasicMaterial({ color: PIN_COLOR, transparent: true, opacity: 0.35 })
-    );
-    const position = toVector(lat, lon, 1.01);
-    core.position.copy(position);
-    halo.position.copy(position);
-    globe.add(core, halo);
-    pins[key] = { core, halo, position };
+    const position = toVector(lat, lon, 1.012);
+    const geometry = new THREE.BufferGeometry().setFromPoints([position]);
+    const point = new THREE.Points(geometry, pinMaterial);
+    globe.add(point);
+    pins[key] = { point, position };
   }
 
   Object.keys(CITY_COORDS).forEach((key) => addCity(key, CITY_COORDS[key].lat, CITY_COORDS[key].lon));
 
+  const callout = document.createElement("div");
+  callout.className = "globe-callout";
+  callout.setAttribute("aria-hidden", "true");
+  callout.innerHTML = '<span class="callout-leader"></span><span class="callout-body"><span class="callout-name"></span><span class="callout-coord"></span></span>';
+  mount.appendChild(callout);
+  const calloutName = callout.querySelector(".callout-name");
+  const calloutCoord = callout.querySelector(".callout-coord");
+
+  function formatCoord(lat, lon) {
+    const ns = lat >= 0 ? "N" : "S";
+    const ew = lon >= 0 ? "E" : "W";
+    return `${Math.abs(lat).toFixed(2)}° ${ns}, ${Math.abs(lon).toFixed(2)}° ${ew}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Turning, dragging, tilting and focusing
+  // ---------------------------------------------------------------------------
+
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let rotX = 0.3;
+  const TURN_SPEED = (Math.PI * 2) / 70; // one revolution in seventy seconds
+  let rotX = 0.35;
   let rotY = 0;
-  let targetX = 0.3;
+  let targetX = 0.35;
   let targetY = 0;
+  let tiltX = 0;
+  let tiltY = 0;
   let activeKey = null;
   let dragging = false;
   let lastPointer = { x: 0, y: 0 };
@@ -161,14 +252,13 @@
   function focus(key) {
     const pin = pins[key];
     if (!pin) return;
+    if (activeKey && pins[activeKey]) pins[activeKey].point.material = pinMaterial;
     activeKey = key;
-    Object.keys(pins).forEach((k) => {
-      const color = k === key ? PIN_ACTIVE_COLOR : PIN_COLOR;
-      pins[k].core.material.color.set(color);
-      pins[k].halo.material.color.set(color);
-    });
+    pin.point.material = activeMaterial;
+    calloutName.textContent = key;
+    calloutCoord.textContent = formatCoord(CITY_COORDS[key].lat, CITY_COORDS[key].lon);
 
-    // Spin the shortest way round so the city faces the camera.
+    // Spin the shortest way round so the city faces the camera
     const wanted = Math.atan2(-pin.position.x, pin.position.z);
     let delta = (wanted - targetY) % (Math.PI * 2);
     if (delta > Math.PI) delta -= Math.PI * 2;
@@ -199,6 +289,14 @@
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
 
+  // The pointer tilts the view a few degrees
+  if (!reducedMotion && window.matchMedia("(hover: hover)").matches) {
+    window.addEventListener("pointermove", (event) => {
+      tiltY = ((event.clientX / window.innerWidth) - 0.5) * 0.12;
+      tiltX = ((event.clientY / window.innerHeight) - 0.5) * 0.08;
+    }, { passive: true });
+  }
+
   function resize() {
     const size = mount.clientWidth;
     if (size) renderer.setSize(size, size, false);
@@ -211,25 +309,53 @@
     new IntersectionObserver((entries) => (visible = entries[0].isIntersecting)).observe(mount);
   }
 
+  // The sweep passes every seven seconds and takes 2.4 seconds to cross
+  const SWEEP_EVERY = 7000;
+  const SWEEP_TAKES = 2400;
+  const easeInOut = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+  const projected = new THREE.Vector3();
+  let lastFrame = performance.now();
+
+  function placeCallout() {
+    const pin = activeKey && pins[activeKey];
+    if (!pin) {
+      callout.classList.remove("is-shown");
+      return;
+    }
+    pin.point.updateMatrixWorld();
+    projected.copy(pin.position).applyMatrix4(globe.matrixWorld);
+    const facing = projected.clone().normalize().dot(camera.position.clone().normalize());
+    projected.project(camera);
+    const size = mount.clientWidth;
+    const x = (projected.x * 0.5 + 0.5) * size;
+    const y = (-projected.y * 0.5 + 0.5) * size;
+    callout.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+    callout.classList.toggle("is-shown", facing > 0.25);
+    // On the right half, point the leader left so the label stays on screen
+    callout.classList.toggle("is-left", x > size * 0.55);
+  }
+
   function frame(now) {
     requestAnimationFrame(frame);
+    const dt = Math.min(0.05, (now - lastFrame) / 1000);
+    lastFrame = now;
     if (!visible) return;
 
-    if (!dragging && !reducedMotion && now > pausedUntil) targetY += 0.0025;
+    if (!dragging && !reducedMotion && now > pausedUntil) targetY += TURN_SPEED * dt;
     rotX += (targetX - rotX) * 0.08;
     rotY += (targetY - rotY) * 0.08;
-    globe.rotation.x = rotX;
-    globe.rotation.y = rotY;
+    globe.rotation.x = rotX + tiltX;
+    globe.rotation.y = rotY + tiltY;
 
-    Object.keys(pins).forEach((key, i) => {
-      const pulse = reducedMotion ? 0.5 : (now / 1400 + i * 0.25) % 1;
-      const boost = key === activeKey ? 1.5 : 1;
-      pins[key].core.scale.setScalar(boost);
-      pins[key].halo.scale.setScalar(boost * (1 + pulse * 2.4));
-      pins[key].halo.material.opacity = 0.4 * (1 - pulse);
-    });
+    if (reducedMotion) {
+      pointMaterial.uniforms.uSweep.value = 0.2; // one still frame, the sweep stopped mid-globe
+    } else {
+      const t = (now % SWEEP_EVERY) / SWEEP_TAKES;
+      pointMaterial.uniforms.uSweep.value = t < 1 ? 1.15 - easeInOut(t) * 2.3 : 5;
+    }
 
     renderer.render(scene, camera);
+    placeCallout();
   }
   requestAnimationFrame(frame);
 
