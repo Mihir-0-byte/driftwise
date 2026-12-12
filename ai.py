@@ -21,7 +21,16 @@ import urllib.request
 from collections import defaultdict, deque
 
 API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-MODEL = os.environ.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct")
+# NVIDIA retires models from time to time (Llama 3.3 70B was removed in late 2026).
+# The site tries these in order and remembers the first one that answers.
+# To pick a model yourself, set NVIDIA_MODEL in .env or in Render.
+MODELS = [m for m in [
+    os.environ.get("NVIDIA_MODEL", "").strip(),
+    "mistralai/mistral-large-4-1t-a52b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "google/gemma-3-12b-it",
+] if m]
+_working_model = {"name": None}
 
 # The site is public, so limit how fast anyone can spend your credits
 PER_VISITOR_PER_HOUR = int(os.environ.get("AI_PER_VISITOR_PER_HOUR", "20"))
@@ -76,8 +85,26 @@ def chat(system, user, max_tokens=1200, temperature=0.2):
     key = os.environ.get("NVIDIA_API_KEY", "").strip()
     if not key:
         raise AIError("The AI isn't set up on this site.", 503)
+    # Try the model that worked last time first, then the rest of the list
+    order = [_working_model["name"]] if _working_model["name"] else []
+    order += [m for m in MODELS if m not in order]
+    for model in order:
+        try:
+            text = _ask_model(key, model, system, user, max_tokens, temperature)
+        except _ModelGone:
+            continue  # retired or unknown: try the next model
+        _working_model["name"] = model
+        return text
+    raise AIError("The AI models this site uses are no longer available. Set NVIDIA_MODEL to a current one.", 502)
+
+
+class _ModelGone(Exception):
+    pass
+
+
+def _ask_model(key, model, system, user, max_tokens, temperature):
     body = json.dumps({
-        "model": MODEL,
+        "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": temperature,
         "top_p": 0.7,
@@ -101,13 +128,19 @@ def chat(system, user, max_tokens=1200, temperature=0.2):
             raise AIError("The AI account has run out of credits.", 502) from e
         if e.code == 429:
             raise AIError("The AI is busy right now. Please try again in a minute.", 429) from e
+        if e.code in (404, 410):
+            raise _ModelGone(model) from e
         raise AIError(f"The AI service returned an error ({e.code}). Please try again.", 502) from e
     except OSError as e:
         raise AIError("Couldn't reach the AI service. Please try again.", 502) from e
     try:
-        return data["choices"][0]["message"]["content"] or ""
+        text = data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError) as e:
         raise AIError("The AI gave an empty answer. Please try again.", 502) from e
+    # Some models think out loud inside <think> tags first: keep only the answer
+    if "</think>" in text:
+        text = text.split("</think>", 1)[1]
+    return text.strip()
 
 
 def find_json(text):
