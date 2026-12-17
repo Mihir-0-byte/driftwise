@@ -1,10 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "python3 tools/vercel_static.py",
   "functions": {
     "server.py": {
       "maxDuration": 120,
-      "excludeFiles": "{frontend/**,public/**,backup/**,tests/**,tools/**,*.md,*.pdf}"
+      "excludeFiles": "{frontend/**,backup/**,tests/**,tools/**,*.md,*.pdf}"
     }
   },
   "headers": [

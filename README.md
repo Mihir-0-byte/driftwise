@@ -256,12 +256,18 @@ upload the changed files to GitHub again and Render rebuilds it automatically.
 ## Deploy on Vercel
 
 Vercel runs `server.py` as a serverless Python function and serves the React
-site's pictures, videos and code from its CDN. The settings are in
-`vercel.json`; `tools/vercel_static.py` copies `site/assets`, `site/photos`,
-`site/video`, `site/audio` and `site/data` into `public/` at deploy time
-(`site/index.html` stays with Flask). Build the frontend on your computer
-(`npm run build` in `frontend/`) and commit `site/` as usual: Vercel doesn't
-need Node.
+site's pictures, videos and code straight from its CDN. The settings are in
+`vercel.json`.
+
+The frontend build (`npm run build` in `frontend/`) is split in two:
+
+- `public/`: the scripts, styles, photos, video, audio and data. Vercel's CDN
+  serves this folder directly, without running Python.
+- `site/index.html`: the page itself, which Flask serves (so it gets the
+  visitor counter, a "check for a newer version" header and proper 404s).
+
+Commit both folders after building, as before: Vercel doesn't need Node. On
+your computer and on Render, Flask serves both folders.
 
 On Vercel the disk is read-only, so:
 
@@ -348,7 +354,8 @@ say it's busy, and waiting a minute fixes it.
 | `people.py` | Accounts and each person's saved trips (Supabase online, `people.db` on your computer). |
 | `hosting.py` | Where the site is running (your computer, Render or Vercel) and what that allows. |
 | `limits.py` | Rate limits, shared through Supabase when it's set up. |
-| `vercel.json`, `tools/vercel_static.py` | Vercel settings and its build step. |
+| `vercel.json` | Vercel settings (cache and security headers, the Flask function). |
+| `public/`, `site/index.html` | The built React site (`npm run build` in `frontend/`): files for the CDN, and the page. |
 | `tests/` | Backend tests: `python -m unittest discover -s tests -v`. |
 | `website/reviews.html`, `website/reviews.js` | The reviews page. |
 | `.env.example` | Template for your private `.env` file with the AI key. Never upload `.env`. |

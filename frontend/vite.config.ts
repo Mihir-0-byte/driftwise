@@ -1,13 +1,33 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { mkdirSync, renameSync } from "node:fs";
+import { resolve } from "node:path";
 
-// The built site goes to ../site, which server.py serves (locally and on Render).
+// The build goes to ../public, which Vercel's CDN serves directly (scripts,
+// styles, photos, video, audio, data). The page itself, index.html, is moved
+// to ../site, where Flask (server.py) serves it so it keeps the visitor
+// counter, the "always check for a newer version" header and proper 404s.
+// On your computer and on Render, Flask serves both folders.
 // During development, /api calls are passed on to the Python server on port 5000.
+const OUT = resolve(__dirname, "../public");
+const PAGE_DIR = resolve(__dirname, "../site");
+
+function pageToSite(): Plugin {
+  return {
+    name: "driftwise-page-to-site",
+    apply: "build",
+    closeBundle() {
+      mkdirSync(PAGE_DIR, { recursive: true });
+      renameSync(resolve(OUT, "index.html"), resolve(PAGE_DIR, "index.html"));
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), pageToSite()],
   build: {
-    outDir: "../site",
+    outDir: OUT,
     emptyOutDir: true,
     chunkSizeWarningLimit: 1200,
   },

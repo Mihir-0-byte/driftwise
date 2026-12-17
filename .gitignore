@@ -72,9 +72,8 @@ AUDIT.md
 Driftwise-Audit.pdf
 Driftwise-Step0-Git-Setup.pdf
 
-# Vercel: public/ is made from site/ at deploy time (tools/vercel_static.py),
-# and .vercel/ holds the local link to the Vercel project
-public/
+# Vercel: .vercel/ holds the local link to the Vercel project.
+# (public/ IS committed: it's the React build's files, served by Vercel's CDN.)
 .vercel/
 
 # Plans and reports kept on your computer only

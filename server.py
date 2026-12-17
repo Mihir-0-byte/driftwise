@@ -77,7 +77,9 @@ import nearby  # noqa: E402
 from data import city_info, places  # noqa: E402
 
 WEBSITE = ROOT / "website"
-SITE = ROOT / "site"            # the built React app (npm run build in frontend/)
+SITE = ROOT / "site"            # the React app's page, index.html (npm run build in frontend/)
+STATIC = ROOT / "public"        # its scripts, styles, photos, video, audio and data: on Vercel the
+                                # CDN serves this folder directly; locally and on Render, Flask does
 APP_ROUTES = ("/", "/explore", "/plan", "/login")
 # On Vercel the code's folder is read-only, so the place cache lives in the
 # temporary folder there (it's only for speed: losing it just means looking up again)
@@ -267,39 +269,39 @@ def classic():
 @app.get("/assets/<path:name>")
 def app_asset(name):
     # File names contain a content hash, so browsers may keep them for a year
-    response = send_from_directory(SITE / "assets", name, max_age=31536000)
+    response = send_from_directory(STATIC / "assets", name, max_age=31536000)
     response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     return response
 
 
 @app.get("/photos/<path:name>")
 def app_photo(name):
-    return send_from_directory(SITE / "photos", name, max_age=604800)
+    return send_from_directory(STATIC / "photos", name, max_age=604800)
 
 
 @app.get("/video/<path:name>")
 def app_video(name):
     # Short travel clips (Mixkit free licence); browsers stream them in ranges
-    return send_from_directory(SITE / "video", name, max_age=604800, conditional=True)
+    return send_from_directory(STATIC / "video", name, max_age=604800, conditional=True)
 
 
 @app.get("/audio/<path:name>")
 def app_audio(name):
     # Sound for the globe (NASA's Earth chorus recording, public domain)
-    return send_from_directory(SITE / "audio", name, max_age=604800, conditional=True)
+    return send_from_directory(STATIC / "audio", name, max_age=604800, conditional=True)
 
 
 @app.get("/data/<path:name>")
 def app_data(name):
     # Static data files the site draws with (e.g. the world map's land points).
     # Big JSON files have a ready-made gzip copy next to them: send that when the browser accepts it.
-    gz = SITE / "data" / (name + ".gz")
+    gz = STATIC / "data" / (name + ".gz")
     if name.endswith(".json") and gz.is_file() and "gzip" in request.headers.get("Accept-Encoding", ""):
-        response = send_from_directory(SITE / "data", name + ".gz", max_age=604800, mimetype="application/json")
+        response = send_from_directory(STATIC / "data", name + ".gz", max_age=604800, mimetype="application/json")
         response.headers["Content-Encoding"] = "gzip"
         response.headers["Vary"] = "Accept-Encoding"
         return response
-    return send_from_directory(SITE / "data", name, max_age=604800)
+    return send_from_directory(STATIC / "data", name, max_age=604800)
 
 
 @app.get("/reviews")

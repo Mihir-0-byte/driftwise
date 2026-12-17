@@ -270,8 +270,8 @@ LOCAL = {"SECRET_KEY": TEST_SECRET}
 # ---------------------------------------------------------------------------
 
 def a_real_file(folder):
-    files = sorted(p for p in (ROOT / "site" / folder).rglob("*") if p.is_file())
-    return files[0].relative_to(ROOT / "site" / folder).as_posix()
+    files = sorted(p for p in (ROOT / "public" / folder).rglob("*") if p.is_file())
+    return files[0].relative_to(ROOT / "public" / folder).as_posix()
 
 
 def route_requests():
@@ -367,33 +367,42 @@ class RouteInventory(Base):
 # ---------------------------------------------------------------------------
 
 class StaticFiles(Base):
-    def test_build_step_copies_site_files_but_not_index(self):
-        out = pathlib.Path(self.tmp) / "public"
-        import runpy
-        mod = runpy.run_path(str(ROOT / "tools" / "vercel_static.py"))
-        with contextlib.redirect_stdout(io.StringIO()):
-            mod["build"](out)
-        self.assertFalse((out / "index.html").exists(), "index.html must stay with Flask")
-        for folder in ["assets", "photos", "video", "audio", "data"]:
-            src = sorted(p.relative_to(ROOT / "site" / folder) for p in (ROOT / "site" / folder).rglob("*") if p.is_file())
-            dst = sorted(p.relative_to(out / folder) for p in (out / folder).rglob("*") if p.is_file())
-            self.assertEqual(src, dst, folder)
-        html = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
+    """The React build is split: public/ (served by Vercel's CDN) and site/index.html (Flask)."""
+    FOLDERS = ["assets", "photos", "video", "audio", "data"]
+
+    def test_layout(self):
+        self.assertTrue((ROOT / "site" / "index.html").is_file())
+        self.assertEqual(sorted(p.name for p in (ROOT / "site").iterdir()), ["index.html"], "site/ holds only the page")
+        self.assertFalse((ROOT / "public" / "index.html").exists(), "index.html must stay with Flask, not the CDN")
+        for folder in self.FOLDERS:
+            self.assertTrue(any((ROOT / "public" / folder).rglob("*")), folder)
+
+    def test_page_finds_every_script_and_style(self):
         import re
-        for ref in re.findall(r'(?:src|href)="/(assets/[^"]+)"', html):
-            self.assertTrue((out / ref).is_file(), ref)
+        html = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
+        refs = re.findall(r'(?:src|href)="/(assets/[^"]+)"', html)
+        self.assertTrue(refs)
+        for ref in refs:
+            self.assertTrue((ROOT / "public" / ref).is_file(), ref)
 
     def test_media_too_big_for_a_function_is_on_the_cdn(self):
-        big = [p for p in (ROOT / "site").rglob("*") if p.is_file() and p.stat().st_size > 4_500_000]
+        big = [p for p in ROOT.rglob("*") if p.is_file() and p.stat().st_size > 4_500_000
+               and not any(part in ("frontend", "backup", ".git", "node_modules") for part in p.relative_to(ROOT).parts)]
         for p in big:
-            self.assertIn(p.relative_to(ROOT / "site").parts[0], ["assets", "photos", "video", "audio", "data"], p)
+            self.assertEqual(p.relative_to(ROOT).parts[0], "public", p)
+
+    def test_public_is_committed_not_ignored(self):
+        import subprocess
+        for f in ["public/assets/x.js", "frontend/public/photos/new.webp"]:
+            ignored = subprocess.run(["git", "check-ignore", "-q", "--no-index", f], cwd=ROOT).returncode == 0
+            self.assertFalse(ignored, f"{f} would be left out of Git")
 
     def test_vercel_json(self):
         cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
-        self.assertIn("tools/vercel_static.py", cfg["buildCommand"])
+        self.assertNotIn("buildCommand", cfg, "public/ is committed; no build step is needed")
         self.assertEqual(list(cfg["functions"]), ["server.py"])
         sources = [h["source"] for h in cfg["headers"]]
-        for folder in ["assets", "photos", "video", "audio", "data"]:
+        for folder in self.FOLDERS:
             self.assertIn(f"/{folder}/(.*)", sources)
         self.assertIn("immutable", json.dumps(cfg["headers"][0]))
         # the function must still contain everything Flask reads at run time
@@ -401,7 +410,7 @@ class StaticFiles(Base):
         needed = ["server.py", "people.py", "nearby.py", "guide.py", "ai.py", "reviews.py", "data.py", "hosting.py",
                   "limits.py", "requirements.txt", "site/index.html", "website/index.html", "website/privacy.html",
                   "website/reviews.html", "website/styles.css", "website/script.js", "website/globe.js",
-                  "website/countries.json", "website/reviews.js"]
+                  "website/countries.json", "website/reviews.js", "public/assets"]
         for f in needed:
             self.assertTrue((ROOT / f).exists(), f)
             self.assertFalse(any(fnmatch.fnmatch(f, g.replace("**", "*")) for g in globs), f"{f} would be left out")
