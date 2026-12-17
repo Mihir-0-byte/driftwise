@@ -12,3 +12,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.7
+      # Signs the sign-in cookie. Render makes a long random value once.
+      - key: SECRET_KEY
+        generateValue: true

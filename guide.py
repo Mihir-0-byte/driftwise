@@ -681,7 +681,8 @@ def build_areas(raw_areas, code, used):
         for place in pick_for_area([p for p in area_listings if simple_name(p["name"]) not in used], code):
             used.add(simple_name(place["name"]))
             places.append({"name": place["name"], "cost": place["cost"], "type": place["type"],
-                           "about": place["about"], "estimated": place["estimated"]})
+                           "about": place["about"], "estimated": place["estimated"],
+                           "lat": place.get("lat"), "lon": place.get("lon")})
         if any(p["type"] == "sightseeing" for p in places):
             areas[area_name] = places
         if len(areas) == MAX_AREAS:
@@ -741,7 +742,8 @@ def find_city(query):
         if sight_count(extras) >= 2:
             add_costs(extras, code)
             areas["More to see nearby"] = [{"name": p["name"], "cost": p["cost"], "type": p["type"],
-                                            "about": p["about"], "estimated": p["estimated"]} for p in extras]
+                                            "about": p["about"], "estimated": p["estimated"],
+                                            "lat": p.get("lat"), "lon": p.get("lon")} for p in extras]
     else:
         # No travel guide: build areas from what's around the place,
         # starting with the place itself

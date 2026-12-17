@@ -34,8 +34,13 @@
   <main>
     <article class="section container prose">
       <h1>Privacy</h1>
-      <p class="lead">Driftwise has no accounts, no ads, and sets no cookies of its own. It doesn't sell or share data for advertising.</p>
-      <p class="hint">Last updated 12 December 2026.</p>
+      <p class="lead">Driftwise has no ads and doesn't sell or share data for advertising. The only cookie it sets is the one that keeps you signed in.</p>
+      <p class="hint">Last updated 16 December 2026.</p>
+
+      <h2>Your account</h2>
+      <p>You need a free account to have Driftwise make an itinerary. Your account keeps your name, your email address, and your trips (destinations, dates, plans, budgets and notes), so you can open them on any device. Your password is never stored: only a scrambled version (a hash) that can check it but can't be turned back into it. Accounts are stored in a Supabase database and are never shown to other people, sold or used to send you marketing.</p>
+      <p>Signing in sets one cookie, which only says which account is signed in. It lasts 30 days, or until you sign out. Signing out also removes your trips from that browser.</p>
+      <p>To delete your account and every trip in it, sign in, click your initial at the top of the page, choose "Account", then "Delete my account". It's removed at once.</p>
 
       <h2>Visit counts</h2>
       <p>We count visits with GoatCounter to see how many people use the site and which features they use, like how many trips are planned. GoatCounter keeps totals: the pages visited, the site a visitor came from, the browser, the country and the screen size. According to GoatCounter, it doesn't store IP addresses or anything that identifies a person.</p>
@@ -50,7 +55,7 @@
       <p>A review keeps its rating, its text, and the name and place you choose to add. Reviews are stored in a Supabase database and shown publicly once approved. We may decline or remove any review. To have yours removed, <a href="https://github.com/Mihir-0-byte/driftwise/issues" target="_blank" rel="noopener">open an issue on GitHub</a> with the text of the review.</p>
 
       <h2>Limits that use your IP address</h2>
-      <p>To stop the AI and the reviews being misused, the server remembers your IP address in its memory for up to an hour, to count how often it's used. It isn't written to a file, and it's forgotten when the server restarts.</p>
+      <p>To stop the AI, the reviews and sign-in being misused (for example someone guessing passwords), the server remembers your IP address in its memory for up to an hour, to count how often it's used. It isn't written to a file, and it's forgotten when the server restarts.</p>
 
       <h2>Other services the page loads</h2>
       <p>Like most websites, using Driftwise means some services receive your IP address in the normal course of sending you files: Render, which hosts the site and keeps standard request logs; Google Fonts, for the typeface; cdnjs, for the 3D library; and jsDelivr, for the map of the Earth behind the globe. Each has its own privacy policy.</p>

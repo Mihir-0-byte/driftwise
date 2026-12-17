@@ -125,6 +125,50 @@ Supabase pauses free projects after a week without activity. Point your uptime
 checker (below) at `https://YOUR-SITE.onrender.com/api/reviews`, which also keeps
 the database active.
 
+## Accounts (sign in and saved trips)
+
+Anyone can browse and fill in the trip form. When they press **Create my
+trip**, Driftwise asks them to create a free account or sign in, then makes
+the plan. Their trips are saved to their account, so they can open them on
+any device. There's also a sign-in page at `/login`.
+
+Passwords are never stored: only a scrambled hash (scrypt) that can check a
+password but can't be turned back into one. The sign-in is a cookie that page
+scripts can't read, and it lasts 30 days.
+
+**On your computer** accounts are saved in `people.db` (a small SQLite file,
+created automatically). **Online** they live in the same Supabase project as
+the reviews. In Supabase open **SQL Editor**, paste this and click **Run**:
+
+```sql
+create table public.people (
+  id uuid primary key default gen_random_uuid(),
+  created_at timestamptz not null default now(),
+  name text not null check (char_length(name) between 1 and 60),
+  email text not null unique check (email = lower(email)),
+  password_hash text not null
+);
+create table public.trips (
+  person_id uuid not null references public.people(id) on delete cascade,
+  id text not null,
+  data jsonb not null,
+  updated_at timestamptz not null default now(),
+  primary key (person_id, id)
+);
+alter table public.people enable row level security;
+alter table public.trips enable row level security;
+```
+
+As with reviews, row level security with no rules means only your server's
+secret key can read or write these tables.
+
+Also add **SECRET_KEY** in Render (**driftwise → Environment**) with any long
+random text, if Render didn't make one from `render.yaml`. It signs the
+sign-in cookie; changing it signs everyone out.
+
+**To see who has signed up:** Supabase → **Table Editor → people**. To delete
+an account and all its trips, delete the person's row.
+
 ## How many people use it (visitor numbers)
 
 The site counts visits with **GoatCounter**: free for personal sites, no ads, and
@@ -244,6 +288,7 @@ say it's busy, and waiting a minute fixes it.
 | `guide.py` | Finds places anywhere (Wikivoyage, Wikipedia, OpenStreetMap) and converts prices to dollars. |
 | `ai.py` | The optional AI features (NVIDIA API). |
 | `reviews.py` | Stores and checks reviews (Supabase online, `reviews.json` on your computer). |
+| `people.py` | Accounts and each person's saved trips (Supabase online, `people.db` on your computer). |
 | `website/reviews.html`, `website/reviews.js` | The reviews page. |
 | `.env.example` | Template for your private `.env` file with the AI key. Never upload `.env`. |
 | `website/index.html` | The web page. |

@@ -13,3 +13,61 @@ backup/
 # Python
 __pycache__/
 *.pyc
+
+# Frontend tools and libraries (reinstalled with npm install)
+frontend/node_modules/
+
+# Accounts saved while testing on your computer (online they live in Supabase),
+# and the key that signs the sign-in cookie: never upload these
+people.db
+.secret_key
+
+# Any other .env file (e.g. .env.local, .env.production); the example is safe to share
+.env.*
+!.env.example
+
+# SQLite side files and any other local database
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Credentials and keys of any kind
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+service-account*.json
+secrets*.json
+
+# Libraries and build caches (any folder)
+node_modules/
+*.tsbuildinfo
+.vite/
+.cache/
+
+# Python extras
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Windows, OneDrive and editor files
+Thumbs.db
+desktop.ini
+.DS_Store
+*.tmp
+~$*
+.vscode/
+.idea/
+
+# Claude Code's local settings for this folder
+.claude/
+
+# Private notes kept on your computer only (the repository is public)
+AUDIT.md
+Driftwise-Audit.pdf
+Driftwise-Step0-Git-Setup.pdf

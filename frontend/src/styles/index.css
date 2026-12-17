@@ -1,0 +1,291 @@
+@import "tailwindcss";
+@import "@fontsource/instrument-serif/400.css";
+@import "@fontsource/instrument-serif/400-italic.css";
+@import "@fontsource-variable/dm-sans";
+@import "leaflet/dist/leaflet.css";
+
+/* ==========================================================================
+   WINDOW SEAT — Driftwise design system
+   The world seen through an aircraft window: an ultramarine sky field,
+   paper-white cloud, a single sunrise accent, and airport wayfinding type.
+   ========================================================================== */
+
+@theme {
+  --color-sky: #2f3be8;        /* the one strong colour: a clear sky blue */
+  --color-sky-deep: #121a9e;
+  --color-sky-soft: #c7ccff;   /* sky seen through haze */
+  --color-paper: #f5f2ec;      /* cloud / page ground for the planner */
+  --color-cloud: #ffffff;
+  --color-ink: #0d0f1f;
+  --color-ink-2: #3c4060;
+  --color-mute: #767a96;
+  --color-line: #dcd8cd;
+  --color-sun: #ff7c36;        /* the one sharp accent: sunrise */
+  --color-sun-deep: #e2581a;
+  --color-go: #1f8a5b;
+
+  --font-display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+  --font-sans: "DM Sans Variable", system-ui, sans-serif;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-io: cubic-bezier(0.83, 0, 0.17, 1);
+}
+
+@layer base {
+  html {
+    background: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  body { overflow-x: clip; min-height: 100dvh; background: var(--color-paper); }
+  ::selection { background: var(--color-sun); color: var(--color-ink); }
+  :focus-visible { outline: 2px solid var(--color-sun); outline-offset: 3px; border-radius: 6px; }
+  input, select, textarea, button { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  [hidden] { display: none !important; }
+  img { -webkit-user-drag: none; }
+  h1, h2, h3 { text-wrap: balance; font-family: var(--font-display); font-weight: 400; line-height: 0.98; letter-spacing: -0.02em; }
+  p { text-wrap: pretty; }
+}
+
+@layer components {
+  /* Wayfinding display type: tall, condensed, set tight */
+  .display {
+    font-family: var(--font-display);
+    font-weight: 400;
+    line-height: 0.95;
+    letter-spacing: -0.025em;
+  }
+  /* The accent word in a headline: italic, in sky blue */
+  .accent { font-style: italic; color: var(--color-sky); padding-right: 0.06em; }
+  .display-light { font-weight: 300; }
+  .eyebrow { font-size: 0.8rem; font-weight: 500; letter-spacing: 0.01em; color: var(--color-mute); }
+
+  /* Buttons */
+  .btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.55rem;
+    min-height: 3rem;
+    padding: 0 1.35rem;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 0.95rem;
+    white-space: nowrap;
+    overflow: hidden;
+    isolation: isolate;
+    transition: color 0.45s var(--ease-out), background-color 0.45s var(--ease-out), border-color 0.45s var(--ease-out), transform 0.35s var(--ease-out);
+  }
+  .btn:active { transform: scale(0.96); }
+  .btn:disabled { opacity: 0.4; pointer-events: none; }
+  /* A fill that grows from the pointer's side */
+  .btn::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    transform: scale(0, 1);
+    transform-origin: var(--ox, left) center;
+    transition: transform 0.55s var(--ease-out);
+  }
+  .btn:hover::after { transform: scale(1, 1); }
+  .btn-sun { background: var(--color-sun); color: var(--color-ink); }
+  .btn-sun::after { background: var(--color-cloud); }
+  .btn-sky { background: var(--color-sky); color: var(--color-cloud); }
+  .btn-sky::after { background: var(--color-ink); }
+  .btn-line { border: 1.5px solid currentColor; }
+  .btn-line::after { background: currentColor; }
+  .btn-line:hover > * { color: var(--color-sky); mix-blend-mode: normal; }
+  .on-sky .btn-line:hover > * { color: var(--color-sky); }
+  .btn-ink { background: var(--color-ink); color: var(--color-cloud); }
+  .btn-ink::after { background: var(--color-sky); }
+  .btn-soft { background: var(--color-cloud); color: var(--color-ink); box-shadow: 0 1px 0 rgb(13 15 31 / 0.06), 0 0 0 1px rgb(13 15 31 / 0.08); }
+  .btn-soft::after { background: var(--color-ink); }
+  .btn-soft:hover { color: var(--color-cloud); }
+  .btn-glass { background: rgb(255 255 255 / 0.1); color: var(--color-cloud); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.25); }
+  .btn-glass::after { background: var(--color-cloud); }
+  .btn-glass:hover { color: var(--color-ink); }
+  .btn-sm { min-height: 2.35rem; padding: 0 1rem; font-size: 0.85rem; }
+
+  .icon-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 2.35rem;
+    height: 2.35rem;
+    border-radius: 999px;
+    color: var(--color-ink-2);
+    transition: background-color 0.3s, color 0.3s, transform 0.3s var(--ease-out);
+  }
+  .icon-btn:hover { background: color-mix(in oklab, var(--color-sky) 10%, transparent); color: var(--color-sky); }
+  .icon-btn:active { transform: scale(0.9); }
+
+  /* Fields */
+  .label { display: block; margin-bottom: 0.35rem; font-size: 0.78rem; font-weight: 600; color: var(--color-ink-2); }
+  .field {
+    width: 100%;
+    min-height: 2.8rem;
+    padding: 0.55rem 0.85rem;
+    border: 1.5px solid var(--color-line);
+    border-radius: 0.75rem;
+    background: var(--color-cloud);
+    transition: border-color 0.25s, box-shadow 0.25s;
+  }
+  .field:hover { border-color: var(--color-mute); }
+  .field:focus { outline: none; border-color: var(--color-sky); box-shadow: 0 0 0 4px color-mix(in oklab, var(--color-sky) 14%, transparent); }
+  textarea.field { min-height: 5rem; resize: vertical; }
+  select.field { appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%233c4060' stroke-width='2.4'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 0.8rem center; padding-right: 2.2rem; }
+  input[type="range"] { accent-color: var(--color-sky); }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-height: 2.15rem;
+    padding: 0 0.85rem;
+    border: 1.5px solid var(--color-line);
+    border-radius: 999px;
+    font-size: 0.84rem;
+    font-weight: 500;
+    color: var(--color-ink-2);
+    background: var(--color-cloud);
+    transition: all 0.35s var(--ease-out);
+    white-space: nowrap;
+  }
+  .chip:hover { border-color: var(--color-sky); color: var(--color-sky); }
+  .chip[aria-pressed="true"] { background: var(--color-sky); border-color: var(--color-sky); color: var(--color-cloud); }
+
+  .panel { background: var(--color-cloud); border: 1.5px solid var(--color-line); border-radius: 1.5rem; }
+
+  /* Airplane-window shape */
+  .porthole { border-radius: 42% / 30%; }
+
+  /* Masked line reveal for headlines */
+  .line-mask { display: block; overflow: clip; padding-bottom: 0.05em; }
+
+  /* Leaflet in the planner palette */
+  .leaflet-container { font-family: var(--font-sans); background: #e9e6dd; }
+  .map-tiles { filter: grayscale(0.55) contrast(0.92) brightness(1.04); }
+  .leaflet-control-zoom a { color: var(--color-ink) !important; border-color: var(--color-line) !important; }
+  .leaflet-popup-content { margin: 0.7rem 0.9rem; font-size: 0.85rem; }
+  .pin {
+    display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px;
+    background: var(--pin, var(--color-sky)); color: #fff; font: 700 12px var(--font-sans);
+    border: 2.5px solid #fff; box-shadow: 0 6px 16px -6px rgb(13 15 31 / 0.6);
+    transition: transform 0.4s var(--ease-out);
+  }
+  .pin-wrap.is-active .pin { transform: scale(1.35); }
+  .pin-wrap.is-active { z-index: 1000 !important; }
+  .pin-drop { animation: pin-drop 0.6s var(--ease-out) both; }
+  @keyframes pin-drop { from { transform: translateY(-18px) scale(0.6); opacity: 0; } to { transform: none; opacity: 1; } }
+  .pin-home { width: 16px; height: 16px; border-radius: 50%; background: var(--color-sun); border: 3px solid #fff; box-shadow: 0 0 0 6px rgb(255 124 54 / 0.3); }
+
+  /* The traveller breathes */
+
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not(.motion-full) *, html:not(.motion-full) *::before, html:not(.motion-full) *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* sound button bars */
+@keyframes rl-eq { from { height: 3px; } to { height: 14px; } }
+
+/* Controls on the night background (Explore) */
+@layer components {
+  .on-dark .chip { background: rgb(255 255 255 / 0.06); border-color: rgb(255 255 255 / 0.16); color: rgb(245 242 236 / 0.9); }
+  .on-dark .chip:hover { border-color: rgb(255 255 255 / 0.5); color: #fff; }
+  .on-dark .chip[aria-pressed="true"] { background: var(--color-sun); border-color: var(--color-sun); color: var(--color-ink); }
+  .on-dark .field { background-color: rgb(255 255 255 / 0.06); border-color: rgb(255 255 255 / 0.16); color: var(--color-cloud); }
+  .on-dark .field:hover { border-color: rgb(255 255 255 / 0.4); }
+  .on-dark .field option { color: var(--color-ink); }
+  .on-dark select.field { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23f5f2ec' stroke-width='2.4'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
+  .on-dark .icon-btn { color: var(--color-cloud); }
+  .on-dark .icon-btn:hover { background: rgb(255 255 255 / 0.1); color: #fff; }
+}
+
+/* ---------------------------------------------------------------------------
+   Night: the planner's dark theme. The page's colour tokens are swapped, so
+   every panel, field and button follows without changing each component.
+   (Set on <html> while the planner is open, so dialogs are covered too.)
+--------------------------------------------------------------------------- */
+html.night {
+  /* a survey map at night: graphite, white ink, one red for warnings */
+  --color-paper: #121214;
+  --color-cloud: #1b1b1e;
+  --color-ink: #f4f4f5;
+  --color-ink-2: #d4d4d8;
+  --color-mute: #9b9ba3;
+  --color-line: #303035;
+  --color-sky: #f4f4f5;
+  --color-sky-soft: #2a2a2f;
+  --color-sky-deep: #ffffff;
+  --color-sun: #f4f4f5;
+  --color-sun-deep: #ff6b5b;
+  color-scheme: dark;
+}
+html.night .btn-sun { color: #111113; }
+html.night .btn-sun::after { background: #d4d4d8; }
+html.night .btn-sky { color: #111113; }
+html.night .btn-sky::after { background: #d4d4d8; }
+html.night .btn-sky:hover > *, html.night .btn-sun:hover > * { color: #111113; }
+html.night .chip[aria-pressed="true"] { color: #111113; }
+/* panels: dark graphite sheets with a hairline edge, like map paper */
+html.night .panel {
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.04), rgb(255 255 255 / 0)), rgb(16 16 18 / 0.8);
+  border-color: rgb(255 255 255 / 0.13);
+  box-shadow: 0 30px 60px -36px rgb(0 0 0 / 0.8), inset 0 1px 0 rgb(255 255 255 / 0.06);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+html.night .glass-dialog {
+  background: rgb(18 18 20 / 0.94);
+  border: 1px solid rgb(255 255 255 / 0.14);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+/* small labels read like map annotations */
+html.night .eyebrow, html.night .map-label {
+  font-family: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+  font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--color-mute);
+}
+html.night .map-tiles { filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9) saturate(1.1); }
+html.night .leaflet-container { background: #141416; }
+html.night .leaflet-popup-content-wrapper, html.night .leaflet-popup-tip { background: #1b1b1e; color: var(--color-ink); }
+html.night .leaflet-control-zoom a { background: #1b1b1e; color: var(--color-ink); border-color: #303035; }
+html.night .leaflet-control-attribution { background: rgb(18 18 20 / 0.7); color: #9b9ba3; }
+html.night .leaflet-control-attribution a { color: #f4f4f5; }
+html.night input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(1); }
+/* the site menu and footer keep their usual colours at night */
+html.night header, html.night footer {
+  --color-paper: #f5f2ec;
+  --color-cloud: #ffffff;
+  --color-ink: #0d0f1f;
+  --color-ink-2: #3c4060;
+  --color-mute: #767a96;
+  --color-line: #dcd8cd;
+  --color-sky: #2f3be8;
+  --color-sky-soft: #c7ccff;
+  --color-sky-deep: #121a9e;
+}
+
+/* The planner's beach-colour background (planner/TravelSky.tsx) */
+@keyframes sky-breathe { from { transform: translate3d(0, -22%, 0); } to { transform: translate3d(0, -34%, 0); } }
+@keyframes sun-rise { from { transform: translate3d(0, 6vh, 0) scale(0.95); opacity: 0.8; } to { transform: translate3d(0, -4vh, 0) scale(1.06); opacity: 1; } }
+@keyframes cloud-drift { from { transform: translate3d(0, 0, 0); } 50% { transform: translate3d(25vw, 4vh, 0); } to { transform: translate3d(0, 0, 0); } }
+/* with "reduce motion" on, the sky holds still at its loveliest point */
+@media (prefers-reduced-motion: reduce) {
+  html:not(.motion-full) [class*="animate-[sky-breathe"] { animation: none !important; transform: translate3d(0, -28%, 0); }
+  html:not(.motion-full) [class*="animate-[sun-rise"] { animation: none !important; transform: translate3d(0, 0, 0); }
+}
+/* the planner's sky sits behind the page, so the page itself must be see-through */
+html.night body { background: transparent; }
+

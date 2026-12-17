@@ -6,10 +6,18 @@
 #   POST /api/recommend  {"budget": 300, "days": 2}   -> cities that fit a per-person budget ($)
 #   GET  /countries.json -> every country with its states, for "Browse the world"
 #   GET  /api/status     -> whether the optional AI features are switched on
+#   GET  /api/rates      -> today's exchange rates (per US dollar)
+#   POST /api/nearby     {"lat", "lon", "city", "code", "group"} -> hotels ("stay") or restaurants ("food") near a point
+#   GET  /api/placeinfo?wikidata=Q..&file=.. -> a real photo (Wikimedia Commons) and a short summary for a place
 #   POST /api/autoplan   -> AI: pick an area and places for each day
 #   POST /api/ask        -> AI: answer a travel question about the destination
+#   GET  /, /explore, /plan -> the new site (built from frontend/ into site/)
+#   GET  /classic        -> the previous one-page planner, kept as it was
 #   GET  /reviews        -> the reviews page;  GET /privacy -> the privacy page
 #   GET  /api/reviews    -> approved reviews;  POST /api/reviews -> send a new one
+#   POST /api/signup, /api/login, /api/logout; GET /api/me -> accounts (people.py)
+#   GET  /api/my/trips;  PUT/DELETE /api/my/trips/<id> -> the signed-in person's trips
+#   POST /api/me/delete {password} -> delete the account and all its trips
 #
 # Visitor counting: set GOATCOUNTER_CODE (your GoatCounter site code) and the
 # pages load GoatCounter's counter. Without it, nothing is counted or loaded.
@@ -53,16 +61,21 @@ def load_env_file():
 
 load_env_file()   # before ai.py reads its settings
 
-from flask import Flask, Response, abort, jsonify, request, send_from_directory  # noqa: E402
+from flask import Flask, Response, abort, jsonify, request, send_from_directory, session  # noqa: E402
 
 import re  # noqa: E402
+import urllib.parse  # noqa: E402
 
 import ai  # noqa: E402
 import reviews  # noqa: E402
+import people  # noqa: E402
 import guide  # noqa: E402
+import nearby  # noqa: E402
 from data import city_info, places  # noqa: E402
 
 WEBSITE = ROOT / "website"
+SITE = ROOT / "site"            # the built React app (npm run build in frontend/)
+APP_ROUTES = ("/", "/explore", "/plan", "/login")
 CACHE_FILE = ROOT / "city_cache.json"
 PORT = int(os.environ.get("PORT", 5000))   # hosting services choose the port
 
@@ -112,6 +125,37 @@ app = Flask(__name__, static_folder=None)
 app.json.sort_keys = False   # keep areas in order (best first), not alphabetical
 
 
+def secret_key():
+    """The key that signs the sign-in cookie, so nobody can fake one.
+    Online, set SECRET_KEY in Render's Environment settings (any long random
+    text). On your computer one is made once and kept in .secret_key."""
+    key = os.environ.get("SECRET_KEY", "").strip()
+    if key:
+        return key
+    file = ROOT / ".secret_key"
+    try:
+        return file.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        import secrets
+        key = secrets.token_hex(32)
+        try:
+            file.write_text(key, encoding="utf-8")
+        except OSError:
+            pass   # (e.g. a read-only disk: the key lasts until the server restarts)
+        return key
+
+
+app.secret_key = secret_key()
+app.config.update(
+    SESSION_COOKIE_NAME="driftwise_session",
+    SESSION_COOKIE_HTTPONLY=True,            # page scripts can't read it
+    SESSION_COOKIE_SAMESITE="Lax",           # other sites can't send it with their requests
+    SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),   # https only, online
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,           # stay signed in for 30 days
+    MAX_CONTENT_LENGTH=1_000_000,
+)
+
+
 class BadRequest(Exception):
     pass
 
@@ -143,21 +187,76 @@ def review_error(err):
     return jsonify(error=str(err)), err.status
 
 
-def page(filename):
+def page(filename, folder=WEBSITE, status=200):
     """Send a page, with GoatCounter's counter added when GOATCOUNTER_CODE is set."""
-    html = (WEBSITE / filename).read_text(encoding="utf-8")
+    html = (folder / filename).read_text(encoding="utf-8")
     code = os.environ.get("GOATCOUNTER_CODE", "").strip().lower()
     if re.fullmatch(r"[a-z0-9][a-z0-9-]{1,49}", code):
         tag = (f'<script data-goatcounter="https://{code}.goatcounter.com/count" '
                'async src="https://gc.zgo.at/count.js"></script>')
         html = html.replace("<!-- analytics -->", tag, 1)
-    return Response(html, mimetype="text/html")
+    response = Response(html, mimetype="text/html", status=status)
+    response.headers["Cache-Control"] = "no-cache"   # always check for a newer version
+    return response
+
+
+def app_shell(status=200):
+    """The new site is one page that draws Home, Explore and the Planner itself."""
+    if (SITE / "index.html").exists():
+        return page("index.html", SITE, status)
+    return page("index.html")   # not built yet: fall back to the classic page
 
 
 @app.get("/")
 @app.get("/index.html")
+@app.get("/explore")
+@app.get("/plan")
+@app.get("/login")
 def home():
+    return app_shell()
+
+
+@app.get("/classic")
+def classic():
     return page("index.html")
+
+
+@app.get("/assets/<path:name>")
+def app_asset(name):
+    # File names contain a content hash, so browsers may keep them for a year
+    response = send_from_directory(SITE / "assets", name, max_age=31536000)
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
+@app.get("/photos/<path:name>")
+def app_photo(name):
+    return send_from_directory(SITE / "photos", name, max_age=604800)
+
+
+@app.get("/video/<path:name>")
+def app_video(name):
+    # Short travel clips (Mixkit free licence); browsers stream them in ranges
+    return send_from_directory(SITE / "video", name, max_age=604800, conditional=True)
+
+
+@app.get("/audio/<path:name>")
+def app_audio(name):
+    # Sound for the globe (NASA's Earth chorus recording, public domain)
+    return send_from_directory(SITE / "audio", name, max_age=604800, conditional=True)
+
+
+@app.get("/data/<path:name>")
+def app_data(name):
+    # Static data files the site draws with (e.g. the world map's land points).
+    # Big JSON files have a ready-made gzip copy next to them: send that when the browser accepts it.
+    gz = SITE / "data" / (name + ".gz")
+    if name.endswith(".json") and gz.is_file() and "gzip" in request.headers.get("Accept-Encoding", ""):
+        response = send_from_directory(SITE / "data", name + ".gz", max_age=604800, mimetype="application/json")
+        response.headers["Content-Encoding"] = "gzip"
+        response.headers["Vary"] = "Accept-Encoding"
+        return response
+    return send_from_directory(SITE / "data", name, max_age=604800)
 
 
 @app.get("/reviews")
@@ -188,6 +287,117 @@ def send_review():
     return jsonify(ok=True)
 
 
+# ---------------------------------------------------------------------------
+# Accounts (people.py): sign up, sign in, and each person's saved trips
+# ---------------------------------------------------------------------------
+
+@app.errorhandler(people.AccountError)
+def account_error(err):
+    return jsonify(error=str(err)), err.status
+
+
+def account_body():
+    """The JSON a page sent. Requiring JSON (and a same-site Origin) means another
+    website can't make a signed-in visitor's browser change their account."""
+    origin = request.headers.get("Origin")
+    # (compare host names only: online, Render's proxy turns https into http before Flask sees it)
+    if origin and urllib.parse.urlsplit(origin).netloc != request.host:
+        raise people.AccountError("That request came from another website.", 403)
+    if not request.is_json:
+        raise people.AccountError("Send the details as JSON.", 415)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise people.AccountError("Send the details as JSON.", 400)
+    return body
+
+
+def signed_in_person():
+    person = people.get_person(session.get("person"))
+    if not person:
+        session.pop("person", None)
+    return person
+
+
+def start_session(person):
+    session.clear()
+    session.permanent = True
+    session["person"] = person["id"]
+
+
+@app.get("/api/me")
+def me():
+    person = signed_in_person()
+    response = jsonify(person=people.public(person) if person else None)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/api/signup")
+def sign_up():
+    body = account_body()
+    people.check_limit("signup", visitor_id(), 5, 3600)
+    person = people.sign_up(body)
+    start_session(person)
+    return jsonify(person=person)
+
+
+@app.post("/api/login")
+def log_in():
+    body = account_body()
+    people.check_limit("login", visitor_id(), 10, 900)
+    person = people.sign_in(body)
+    start_session(person)
+    return jsonify(person=person)
+
+
+@app.post("/api/logout")
+def log_out():
+    account_body()
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.post("/api/me/delete")
+def delete_me():
+    body = account_body()
+    person = require_person()
+    people.check_limit("delete", visitor_id(), 10, 900)
+    people.delete_person(person["id"], body.get("password"))
+    session.clear()
+    return jsonify(ok=True)
+
+
+def require_person():
+    person = signed_in_person()
+    if not person:
+        raise people.AccountError("Please sign in first.", 401)
+    return person
+
+
+@app.get("/api/my/trips")
+def my_trips():
+    person = require_person()
+    response = jsonify(trips=people.list_trips(person["id"]))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.put("/api/my/trips/<trip_id>")
+def save_my_trip(trip_id):
+    body = account_body()
+    person = require_person()
+    people.save_trip(person["id"], trip_id, body)
+    return jsonify(ok=True)
+
+
+@app.delete("/api/my/trips/<trip_id>")
+def delete_my_trip(trip_id):
+    account_body()
+    person = require_person()
+    people.delete_trip(person["id"], trip_id)
+    return jsonify(ok=True)
+
+
 @app.get("/data.js")
 def data_js():
     """Hand the places from data.py to the website as JavaScript."""
@@ -202,9 +412,12 @@ def data_js():
 
 @app.get("/<path:name>")
 def site_file(name):
-    if name not in SITE_FILES:
-        abort(404)
-    return send_from_directory(WEBSITE, name)
+    if name in SITE_FILES:
+        return send_from_directory(WEBSITE, name)
+    # Unknown page addresses get the app's own "off the map" page; files stay private
+    if "." not in name.rsplit("/", 1)[-1]:
+        return app_shell(404)
+    abort(404)
 
 
 @app.post("/api/places")
@@ -230,6 +443,34 @@ def find_places():
 
     save_to_cache({key, result["city"].lower()}, result)
     return jsonify(result)
+
+
+@app.get("/api/rates")
+def rates():
+    return jsonify(nearby.live_rates())
+
+
+@app.post("/api/nearby")
+def near():
+    body = request.get_json(silent=True) or {}
+    try:
+        lat, lon = float(body.get("lat")), float(body.get("lon"))
+    except (TypeError, ValueError):
+        raise BadRequest("Give a latitude and longitude.")
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise BadRequest("That point isn't on Earth.")
+    city = str(body.get("city", "")).strip()[:80]
+    code = str(body.get("code", "")).strip().upper()[:2]
+    return jsonify(nearby.stays_and_food(lat, lon, city, code))
+
+
+@app.get("/api/placeinfo")
+def place_info():
+    wikidata = str(request.args.get("wikidata", "")).strip()[:20]
+    file = str(request.args.get("file", "")).strip()[:200]
+    if not re.fullmatch(r"Q\d{1,12}", wikidata or "Q0") or (not wikidata and not file):
+        raise BadRequest("Give a Wikidata ID or a Commons file name.")
+    return jsonify(nearby.place_info(wikidata or None, file or None))
 
 
 @app.get("/api/status")
