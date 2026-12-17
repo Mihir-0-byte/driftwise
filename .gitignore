@@ -71,3 +71,12 @@ desktop.ini
 AUDIT.md
 Driftwise-Audit.pdf
 Driftwise-Step0-Git-Setup.pdf
+
+# Vercel: public/ is made from site/ at deploy time (tools/vercel_static.py),
+# and .vercel/ holds the local link to the Vercel project
+public/
+.vercel/
+
+# Plans and reports kept on your computer only
+VERCEL_PLAN.md
+Driftwise-Vercel-Plan.pdf

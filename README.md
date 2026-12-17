@@ -169,6 +169,29 @@ sign-in cookie; changing it signs everyone out.
 **To see who has signed up:** Supabase → **Table Editor → people**. To delete
 an account and all its trips, delete the person's row.
 
+### Rate limits shared between servers
+
+Sign-in, sign-up, reviews and the AI have limits ("at most 10 sign-in tries in
+15 minutes", "300 AI answers a day"). Online they're counted in Supabase, so
+they hold even when the host runs several copies of the site (Vercel does).
+Run this once in Supabase's **SQL Editor**:
+
+```sql
+create table public.rate_events (
+  id bigint generated always as identity primary key,
+  kind text not null,
+  who text not null,
+  at timestamptz not null default now()
+);
+create index rate_events_lookup on public.rate_events (kind, who, at);
+alter table public.rate_events enable row level security;
+```
+
+`who` is a scrambled code made from the visitor's IP address with
+`SECRET_KEY`; the address itself is never stored, and rows older than two days
+are deleted automatically. Without this table (or without Supabase) the limits
+are counted in memory, as on your computer.
+
 ## How many people use it (visitor numbers)
 
 The site counts visits with **GoatCounter**: free for personal sites, no ads, and
@@ -230,6 +253,40 @@ with no visitors, and the next visit takes up to a minute to wake it. Saved
 search results are cleared whenever it restarts. To update the site later,
 upload the changed files to GitHub again and Render rebuilds it automatically.
 
+## Deploy on Vercel
+
+Vercel runs `server.py` as a serverless Python function and serves the React
+site's pictures, videos and code from its CDN. The settings are in
+`vercel.json`; `tools/vercel_static.py` copies `site/assets`, `site/photos`,
+`site/video`, `site/audio` and `site/data` into `public/` at deploy time
+(`site/index.html` stays with Flask). Build the frontend on your computer
+(`npm run build` in `frontend/`) and commit `site/` as usual: Vercel doesn't
+need Node.
+
+On Vercel the disk is read-only, so:
+
+- **Accounts and reviews need Supabase** (the `people`, `trips`, `reviews`
+  and `rate_events` tables above). Without it they show "not set up".
+- **`SECRET_KEY` is required** for accounts; without it they're switched off.
+- **Preview deployments never use the database**, even if its settings are
+  added there: accounts and reviews are off on previews. Set the Supabase
+  variables for the **Production** environment only.
+- The place cache is kept in the temporary folder, so it's lost now and then
+  (places are just looked up again).
+
+Environment variables (Vercel → Project → Settings → Environment Variables):
+
+| Variable | Production | Preview |
+|---|---|---|
+| `SECRET_KEY` | a long random text | a *different* long random text |
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | yes | **no** |
+| `NVIDIA_API_KEY` | optional | optional (uses your credits) |
+| `GOATCOUNTER_CODE` | optional | no |
+
+To check the backend before deploying: `python -m unittest discover -s tests -v`
+(it simulates Vercel's read-only disk and a Supabase database; nothing is sent
+anywhere).
+
 ## Run the terminal planner
 
 ```
@@ -289,6 +346,10 @@ say it's busy, and waiting a minute fixes it.
 | `ai.py` | The optional AI features (NVIDIA API). |
 | `reviews.py` | Stores and checks reviews (Supabase online, `reviews.json` on your computer). |
 | `people.py` | Accounts and each person's saved trips (Supabase online, `people.db` on your computer). |
+| `hosting.py` | Where the site is running (your computer, Render or Vercel) and what that allows. |
+| `limits.py` | Rate limits, shared through Supabase when it's set up. |
+| `vercel.json`, `tools/vercel_static.py` | Vercel settings and its build step. |
+| `tests/` | Backend tests: `python -m unittest discover -s tests -v`. |
 | `website/reviews.html`, `website/reviews.js` | The reviews page. |
 | `.env.example` | Template for your private `.env` file with the AI key. Never upload `.env`. |
 | `website/index.html` | The web page. |

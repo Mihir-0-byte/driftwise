@@ -11,16 +11,19 @@
 #   - Without those settings (e.g. testing on your computer): in reviews.json
 #     next to this file. To approve one there, change "approved": false to true.
 #     Render wipes this file whenever the site restarts, so use Supabase online.
+#   - On Vercel the disk is read-only: reviews need Supabase there, and are
+#     off on preview deployments (see hosting.py).
 
 import json
-import os
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import defaultdict, deque
 from pathlib import Path
+
+import hosting
+import limits
 
 LOCAL_FILE = Path(__file__).parent / "reviews.json"
 TABLE = "reviews"
@@ -36,9 +39,12 @@ class ReviewError(Exception):
 
 
 def _supabase():
-    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    key = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
-    return (url, key) if url and key else (None, None)
+    return hosting.supabase()
+
+
+def available():
+    """Can reviews be stored here? Not on a read-only disk without Supabase."""
+    return bool(_supabase()[0]) or not hosting.read_only_disk()
 
 
 def storage_name():
@@ -49,19 +55,10 @@ def storage_name():
 # 1. CHECKING A NEW REVIEW
 # ---------------------------------------------------------------------------
 
-_limit_lock = threading.Lock()
-_recent = defaultdict(deque)
-
-
 def check_limit(visitor):
-    now = time.time()
-    with _limit_lock:
-        times = _recent[visitor]
-        while times and now - times[0] > 3600:
-            times.popleft()
-        if len(times) >= NEW_PER_VISITOR_PER_HOUR:
-            raise ReviewError("Thanks for all the feedback! Please try again in an hour.", 429)
-        times.append(now)
+    if limits.check("review", visitor, NEW_PER_VISITOR_PER_HOUR, 3600):
+        raise ReviewError("Thanks for all the feedback! Please try again in an hour.", 429)
+    limits.record("review", visitor)
 
 
 def clean(body):
@@ -121,6 +118,8 @@ def _read_local():
 
 
 def add(review):
+    if not available():
+        raise ReviewError("Reviews can't be sent on this deployment.", 503)
     url, key = _supabase()
     if url:
         _request("POST", f"{url}/rest/v1/{TABLE}", key, review, {"Prefer": "return=minimal"})
@@ -148,6 +147,8 @@ def approved(limit=100):
             "limit": str(limit),
         })
         rows = _request("GET", f"{url}/rest/v1/{TABLE}?{query}", key) or []
+    elif not available():
+        rows = []   # (Vercel without Supabase, e.g. a preview: no reviews to show)
     else:
         rows = [r for r in _read_local() if r.get("approved") is True]
         rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)

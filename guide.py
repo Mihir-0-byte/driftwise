@@ -16,7 +16,6 @@
 import difflib
 import json
 import math
-import os
 import re
 import threading
 import time
@@ -24,10 +23,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import hosting
+
 # Wikipedia and OpenStreetMap ask every app to say who it is. Online, Render
-# provides the site's address in RENDER_EXTERNAL_URL, which we include.
+# or Vercel provides the site's address, which we include (see hosting.py).
 USER_AGENT = "Driftwise-travel-planner/1.0 ({}; student project; uses Wikivoyage and OpenStreetMap)".format(
-    os.environ.get("RENDER_EXTERNAL_URL", "running locally"))
+    hosting.site_address())
 WIKIVOYAGE_API = "https://en.wikivoyage.org/w/api.php"
 WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
 NOMINATIM = "https://nominatim.openstreetmap.org/search"

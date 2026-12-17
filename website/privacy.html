@@ -55,7 +55,7 @@
       <p>A review keeps its rating, its text, and the name and place you choose to add. Reviews are stored in a Supabase database and shown publicly once approved. We may decline or remove any review. To have yours removed, <a href="https://github.com/Mihir-0-byte/driftwise/issues" target="_blank" rel="noopener">open an issue on GitHub</a> with the text of the review.</p>
 
       <h2>Limits that use your IP address</h2>
-      <p>To stop the AI, the reviews and sign-in being misused (for example someone guessing passwords), the server remembers your IP address in its memory for up to an hour, to count how often it's used. It isn't written to a file, and it's forgotten when the server restarts.</p>
+      <p>To stop the AI, the reviews and sign-in being misused (for example someone guessing passwords), the server counts how often each visitor uses them. Your IP address itself is never stored: it's turned into a scrambled code that can't be turned back into the address, and that code is saved with the time of each use in our Supabase database, so the limits work across all of our servers. These records are deleted after two days.</p>
 
       <h2>Other services the page loads</h2>
       <p>Like most websites, using Driftwise means some services receive your IP address in the normal course of sending you files: Render, which hosts the site and keeps standard request logs; Google Fonts, for the typeface; cdnjs, for the 3D library; and jsDelivr, for the map of the Earth behind the globe. Each has its own privacy policy.</p>

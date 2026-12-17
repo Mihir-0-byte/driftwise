@@ -13,9 +13,13 @@
 #   - Without those settings (e.g. testing on your computer): in people.db, a
 #     small SQLite database file next to this file. Render wipes it whenever
 #     the site restarts, so use Supabase online.
+#   - On Vercel the disk is read-only, so accounts need Supabase there; on
+#     Vercel preview deployments accounts are always off (see hosting.py).
+#
+# Rate limits (sign-in, sign-up, deleting) are counted by limits.py, shared
+# through Supabase when it's set up.
 
 import json
-import os
 import re
 import sqlite3
 import threading
@@ -24,11 +28,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections import defaultdict, deque
 from contextlib import contextmanager
 from pathlib import Path
 
 from werkzeug.security import check_password_hash, generate_password_hash
+
+import hosting
+import limits
 
 LOCAL_DB = Path(__file__).parent / "people.db"
 
@@ -49,33 +55,34 @@ class AccountError(Exception):
 
 
 def _supabase():
-    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    key = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
-    return (url, key) if url and key else (None, None)
+    return hosting.supabase()
 
 
 def storage_name():
     return "supabase" if _supabase()[0] else "local file"
 
 
+def available():
+    """Can accounts be stored here? Not on a read-only disk without Supabase."""
+    return bool(_supabase()[0]) or not hosting.read_only_disk()
+
+
+def unavailable_message():
+    if hosting.is_preview():
+        return "Accounts are turned off on preview deployments."
+    return "Accounts aren't set up on this site yet."
+
+
 # ---------------------------------------------------------------------------
 # 1. LIMITS: slow down anyone guessing passwords or making many accounts
 # ---------------------------------------------------------------------------
 
-_limit_lock = threading.Lock()
-_attempts = defaultdict(deque)
-
-
 def check_limit(kind, who, most, seconds):
-    now = time.time()
-    with _limit_lock:
-        times = _attempts[(kind, who)]
-        while times and now - times[0] > seconds:
-            times.popleft()
-        if len(times) >= most:
-            wait = max(1, round((seconds - (now - times[0])) / 60))
-            raise AccountError(f"Too many tries. Please wait about {wait} minute{'s' if wait != 1 else ''} and try again.", 429)
-        times.append(now)
+    wait = limits.check(f"account-{kind}", who, most, seconds)
+    if wait:
+        wait = max(1, round(wait / 60))
+        raise AccountError(f"Too many tries. Please wait about {wait} minute{'s' if wait != 1 else ''} and try again.", 429)
+    limits.record(f"account-{kind}", who)
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +151,9 @@ _db_ready = False
 def _local():
     """The local SQLite database: one connection per use, saved and closed after."""
     global _db_ready
+    if hosting.read_only_disk():
+        # (never reached in normal use: every caller checks available() first)
+        raise AccountError(unavailable_message(), 503)
     with _db_lock:
         con = sqlite3.connect(LOCAL_DB, timeout=10)
         con.row_factory = sqlite3.Row
@@ -188,7 +198,7 @@ def _find_by_email(email):
 
 
 def get_person(person_id):
-    if not person_id:
+    if not person_id or not available():
         return None
     if _supabase()[0]:
         try:

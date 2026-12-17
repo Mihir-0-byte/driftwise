@@ -31,7 +31,9 @@
 # set: in the .env file on your computer, or in Render's Environment settings.
 #
 # Run on your computer:  python server.py   then open http://localhost:5000
-# Online, a hosting service runs it with gunicorn instead (see render.yaml).
+# Online, Render runs it with gunicorn (see render.yaml), or Vercel runs this
+# file's `app` as a serverless function (see vercel.json and hosting.py; on
+# Vercel the disk is read-only, so only the temporary folder is written).
 
 import json
 import os
@@ -67,6 +69,7 @@ import re  # noqa: E402
 import urllib.parse  # noqa: E402
 
 import ai  # noqa: E402
+import hosting  # noqa: E402
 import reviews  # noqa: E402
 import people  # noqa: E402
 import guide  # noqa: E402
@@ -76,7 +79,9 @@ from data import city_info, places  # noqa: E402
 WEBSITE = ROOT / "website"
 SITE = ROOT / "site"            # the built React app (npm run build in frontend/)
 APP_ROUTES = ("/", "/explore", "/plan", "/login")
-CACHE_FILE = ROOT / "city_cache.json"
+# On Vercel the code's folder is read-only, so the place cache lives in the
+# temporary folder there (it's only for speed: losing it just means looking up again)
+CACHE_FILE = (hosting.scratch_dir() / "driftwise_city_cache.json") if hosting.read_only_disk() else ROOT / "city_cache.json"
 PORT = int(os.environ.get("PORT", 5000))   # hosting services choose the port
 
 # Only these files are served, so your code and the cache stay private.
@@ -99,7 +104,7 @@ CACHE_VERSION = 4   # 4 = places say which prices are estimates
 def load_cache():
     try:
         saved = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError):
         return {}
     if not isinstance(saved, dict) or saved.get("version") != CACHE_VERSION:
         return {}   # saved by an older version: start fresh
@@ -114,7 +119,12 @@ def save_to_cache(keys, value):
         for key in keys:
             _cache[key] = value
         data = {"version": CACHE_VERSION, "places": _cache}
-        CACHE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            CACHE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as err:
+            # (the places stay cached in memory; a full disk or read-only folder
+            # must never stop the visitor getting their answer)
+            print(f"server.py: couldn't save the place cache ({err})", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -125,13 +135,29 @@ app = Flask(__name__, static_folder=None)
 app.json.sort_keys = False   # keep areas in order (best first), not alphabetical
 
 
+# False when no lasting key is available (Vercel without SECRET_KEY): accounts
+# are then switched off, because each copy of the site would sign cookies with
+# a different key and people would be signed out at random.
+SECRET_KEY_OK = True
+
+
 def secret_key():
     """The key that signs the sign-in cookie, so nobody can fake one.
-    Online, set SECRET_KEY in Render's Environment settings (any long random
-    text). On your computer one is made once and kept in .secret_key."""
+    Online, set SECRET_KEY in Render's or Vercel's Environment settings (any
+    long random text). On your computer one is made once and kept in .secret_key."""
+    global SECRET_KEY_OK
     key = os.environ.get("SECRET_KEY", "").strip()
     if key:
+        if hosting.is_production() and len(key) < 32:
+            print("server.py: SECRET_KEY is short; use at least 32 random characters.", file=sys.stderr)
         return key
+    if hosting.read_only_disk():
+        import secrets
+        SECRET_KEY_OK = False
+        if not hosting.is_preview():
+            print("server.py: SECRET_KEY isn't set, so accounts are switched off. "
+                  "Add it in Vercel's Environment Variables.", file=sys.stderr)
+        return secrets.token_hex(32)   # (a throwaway key: accounts are off, so nothing depends on it)
     file = ROOT / ".secret_key"
     try:
         return file.read_text(encoding="utf-8").strip()
@@ -150,7 +176,7 @@ app.config.update(
     SESSION_COOKIE_NAME="driftwise_session",
     SESSION_COOKIE_HTTPONLY=True,            # page scripts can't read it
     SESSION_COOKIE_SAMESITE="Lax",           # other sites can't send it with their requests
-    SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),   # https only, online
+    SESSION_COOKIE_SECURE=hosting.uses_https(),             # https only, online (Render, Vercel)
     PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,           # stay signed in for 30 days
     MAX_CONTENT_LENGTH=1_000_000,
 )
@@ -176,10 +202,27 @@ def ai_error(err):
 
 
 def visitor_id():
-    """Who is asking, for the AI limits. Online, Render passes the visitor's
-    address in X-Forwarded-For."""
+    """Who is asking, for the rate limits. Online, Render passes the visitor's
+    address in X-Forwarded-For; Vercel sets X-Real-IP itself (a visitor can't
+    fake it), and also overwrites X-Forwarded-For."""
+    if hosting.on_vercel():
+        real = request.headers.get("X-Real-IP", "").strip()
+        if real:
+            return real
     forwarded = request.headers.get("X-Forwarded-For", "")
     return forwarded.split(",")[0].strip() or request.remote_addr or "unknown"
+
+
+@app.after_request
+def security_headers(response):
+    """Basic protections on every page and answer (static files on Vercel get
+    the same ones from vercel.json)."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    if hosting.is_production():
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 
 
 @app.errorhandler(reviews.ReviewError)
@@ -311,7 +354,15 @@ def account_body():
     return body
 
 
+def accounts_ready():
+    """Raise a clear error if accounts can't work here (e.g. a Vercel preview)."""
+    if not SECRET_KEY_OK or not people.available():
+        raise people.AccountError(people.unavailable_message(), 503)
+
+
 def signed_in_person():
+    if not SECRET_KEY_OK or not people.available():
+        return None
     person = people.get_person(session.get("person"))
     if not person:
         session.pop("person", None)
@@ -335,6 +386,7 @@ def me():
 @app.post("/api/signup")
 def sign_up():
     body = account_body()
+    accounts_ready()
     people.check_limit("signup", visitor_id(), 5, 3600)
     person = people.sign_up(body)
     start_session(person)
@@ -344,6 +396,7 @@ def sign_up():
 @app.post("/api/login")
 def log_in():
     body = account_body()
+    accounts_ready()
     people.check_limit("login", visitor_id(), 10, 900)
     person = people.sign_in(body)
     start_session(person)
@@ -360,6 +413,7 @@ def log_out():
 @app.post("/api/me/delete")
 def delete_me():
     body = account_body()
+    accounts_ready()
     person = require_person()
     people.check_limit("delete", visitor_id(), 10, 900)
     people.delete_person(person["id"], body.get("password"))
@@ -368,6 +422,7 @@ def delete_me():
 
 
 def require_person():
+    accounts_ready()
     person = signed_in_person()
     if not person:
         raise people.AccountError("Please sign in first.", 401)

@@ -15,10 +15,10 @@
 import json
 import os
 import threading
-import time
 import urllib.error
 import urllib.request
-from collections import defaultdict, deque
+
+import limits
 
 API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 # NVIDIA retires models from time to time (Llama 3.3 70B was removed in late 2026).
@@ -53,27 +53,20 @@ def enabled():
 # 1. LIMITS
 # ---------------------------------------------------------------------------
 
-_limit_lock = threading.Lock()
-_visitor_calls = defaultdict(deque)   # visitor -> times of their recent calls
-_day = {"date": "", "count": 0}
+# Counted by limits.py: shared through Supabase when it's set up, so the daily
+# total holds even when Vercel runs several copies of the site at once.
+_limit_lock = threading.Lock()   # (one check-and-count at a time within this copy)
 
 
 def check_limits(visitor):
     """Raise AIError if this visitor, or the whole site, has used its share."""
-    now = time.time()
-    today = time.strftime("%Y-%m-%d", time.gmtime(now))
     with _limit_lock:
-        if _day["date"] != today:
-            _day["date"], _day["count"] = today, 0
-        if _day["count"] >= PER_DAY_TOTAL:
+        if limits.check("ai-day", "site", PER_DAY_TOTAL, since=limits.start_of_today_utc()):
             raise AIError("The AI has reached today's limit for this site. It resets at midnight UTC.", 429)
-        calls = _visitor_calls[visitor]
-        while calls and now - calls[0] > 3600:
-            calls.popleft()
-        if len(calls) >= PER_VISITOR_PER_HOUR:
+        if limits.check("ai-visitor", visitor, PER_VISITOR_PER_HOUR, 3600):
             raise AIError("You've used the AI a lot in the last hour. Please try again a bit later.", 429)
-        calls.append(now)
-        _day["count"] += 1
+        limits.record("ai-visitor", visitor)
+        limits.record("ai-day", "site")
 
 
 # ---------------------------------------------------------------------------
