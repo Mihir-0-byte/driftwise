@@ -91,23 +91,11 @@ in a free **Supabase** database:
 
 1. Make a free account at https://supabase.com and create a project (any name;
    pick the region closest to you).
-2. Open **SQL Editor**, paste this, and click **Run**:
-
-   ```sql
-   create table public.reviews (
-     id bigint generated always as identity primary key,
-     created_at timestamptz not null default now(),
-     name text not null default '',
-     rating smallint not null check (rating between 1 and 5),
-     text text not null check (char_length(text) between 10 and 600),
-     place text not null default '',
-     approved boolean not null default false
-   );
-   alter table public.reviews enable row level security;
-   ```
-
-   Row level security with no rules means nobody can read or write the table
-   from a browser; only your server's secret key can.
+2. Create the tables with the files in `supabase/migrations/`: open **SQL Editor**
+   and run `0000` to `0006`, one at a time and in order. Each runs only once. Then
+   run `supabase/tests/rls_two_users.sql`: it checks the security rules, and always
+   ends with an error on purpose, which should say `RLS TESTS PASSED: 17 of 17`.
+   (Don't use table commands from older versions of this README.)
 3. Open **Project Settings → API Keys**. Copy the **Project URL** and a
    **secret key** (starts with `sb_secret_`). Never put the secret key in a page
    or on GitHub.
@@ -138,65 +126,49 @@ scripts can't read, and it lasts 30 days.
 
 **On your computer** accounts are saved in `people.db` (a small SQLite file,
 created automatically). **Online** they live in the same Supabase project as
-the reviews. In Supabase open **SQL Editor**, paste this and click **Run**:
+the reviews, through Supabase Auth: see the next section.
 
-```sql
-create table public.people (
-  id uuid primary key default gen_random_uuid(),
-  created_at timestamptz not null default now(),
-  name text not null check (char_length(name) between 1 and 60),
-  email text not null unique check (email = lower(email)),
-  password_hash text not null
-);
-create table public.trips (
-  person_id uuid not null references public.people(id) on delete cascade,
-  id text not null,
-  data jsonb not null,
-  updated_at timestamptz not null default now(),
-  primary key (person_id, id)
-);
-alter table public.people enable row level security;
-alter table public.trips enable row level security;
-```
-
-As with reviews, row level security with no rules means only your server's
-secret key can read or write these tables.
+> **Older version:** accounts used to be kept in a table called `people`, with
+> passwords hashed by Driftwise. That code (`people.py`) is still what runs when
+> `SUPABASE_PUBLISHABLE_KEY` isn't set, but the files in `supabase/migrations/`
+> don't create its tables. Don't point it at a project made with them.
 
 Also add **SECRET_KEY** in Render (**driftwise → Environment**) with any long
 random text, if Render didn't make one from `render.yaml`. It signs the
 sign-in cookie; changing it signs everyone out.
 
-**To see who has signed up:** Supabase → **Table Editor → people**. To delete
-an account and all its trips, delete the person's row.
-
 ### Signing in with Supabase Auth and Google (not finished)
 
-A new account system, with Google sign-in, is being built in `auth.py`. It's
-**switched off** unless `SUPABASE_PUBLISHABLE_KEY` is set, so leave that empty for
-now. So far it has only been tested against a fake Supabase on one computer, never
-with the real service or a real Google account. `docs/ACCOUNTS.md` lists what is
-done, what still needs testing, and how to move the live site over safely.
+The new account system is in `auth.py` (signing in, also with Google) and
+`trips.py` (profiles and saved trips). It's **switched off** unless
+`SUPABASE_PUBLISHABLE_KEY` is set, so leave that empty for now. So far it has only
+been tested against a fake Supabase on one computer, never with the real service
+or a real Google account. `docs/ACCOUNTS.md` lists what is done, what still needs
+testing, and how to move the live site over safely.
 
-The accounts described above are for now only: without Supabase, Render keeps
-them in a file that is wiped at every restart.
+| Table | What it keeps | Who can reach it |
+|---|---|---|
+| `profiles` | Name, picture, home currency. Made automatically for each new account | Only its owner |
+| `trips` | Each saved trip, with a version number | Only its owner |
+| `favorites` | Saved hearts (not connected yet) | Only its owner |
+| `trip_ai_runs` | A record of AI plans (not used yet) | Its owner, to read |
+| `reviews`, `rate_events` | Reviews, and counts for the limits below | Only the server's secret key |
+
+**The same trip on two devices:** every save says which version it started from. If
+the trip changed on another device meanwhile, nothing is overwritten: both are kept,
+and the second is called "... (conflicting copy)". A trip deleted on one device isn't
+brought back by another; if that device had unsaved changes, they're kept as
+"... (restored copy)".
+
+The older accounts are for now only: without Supabase, Render keeps them in a file
+that is wiped at every restart.
 
 ### Rate limits shared between servers
 
 Sign-in, sign-up, reviews and the AI have limits ("at most 10 sign-in tries in
 15 minutes", "300 AI answers a day"). Online they're counted in Supabase, so
 they hold even when the host runs several copies of the site (Vercel does).
-Run this once in Supabase's **SQL Editor**:
-
-```sql
-create table public.rate_events (
-  id bigint generated always as identity primary key,
-  kind text not null,
-  who text not null,
-  at timestamptz not null default now()
-);
-create index rate_events_lookup on public.rate_events (kind, who, at);
-alter table public.rate_events enable row level security;
-```
+The table is `rate_events`, made by `supabase/migrations/0006_server_tables.sql`.
 
 `who` is a scrambled code made from the visitor's IP address with
 `SECRET_KEY`; the address itself is never stored, and rows older than two days
@@ -282,8 +254,7 @@ your computer and on Render, Flask serves both folders.
 
 On Vercel the disk is read-only, so:
 
-- **Accounts and reviews need Supabase** (the `people`, `trips`, `reviews`
-  and `rate_events` tables above). Without it they show "not set up".
+- **Accounts and reviews need Supabase** (the tables above). Without it they show "not set up".
 - **`SECRET_KEY` is required** for accounts; without it they're switched off.
 - **Preview deployments don't use the database** unless two things are both
   true: `PREVIEW_DATABASE` is set to `on` for Preview, and `SUPABASE_URL` is the
@@ -305,7 +276,8 @@ Environment variables (Vercel → Project → Settings → Environment Variables
 
 To check the backend before deploying: `python -m unittest discover -s tests -v`
 (it simulates Vercel's read-only disk and a Supabase database; nothing is sent
-anywhere).
+anywhere). For the part that keeps trips in step between devices: `npm test` in
+`frontend/`.
 
 ## Run the terminal planner
 
@@ -367,6 +339,8 @@ say it's busy, and waiting a minute fixes it.
 | `reviews.py` | Stores and checks reviews (Supabase online, `reviews.json` on your computer). |
 | `people.py` | Accounts and each person's saved trips (Supabase online, `people.db` on your computer). |
 | `auth.py` | The new sign-in with Supabase Auth and Google. Switched off for now: see `docs/ACCOUNTS.md`. |
+| `trips.py` | Profiles and saved trips in the new tables (used with `auth.py`). |
+| `supabase/` | The database's tables and security rules, and the test for them. |
 | `hosting.py` | Where the site is running (your computer, Render or Vercel) and what that allows. |
 | `limits.py` | Rate limits, shared through Supabase when it's set up. |
 | `vercel.json` | Vercel settings (cache and security headers, the Flask function). |

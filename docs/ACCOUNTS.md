@@ -9,9 +9,9 @@ Driftwise has two account systems in its code. Only one is used at a time, and
 | `supabase` | It's set, and the other Supabase settings are right and allowed here | Sign-in through Supabase Auth, in `auth.py` |
 | `off` | It's set, but something is missing, mixed up or not allowed | Accounts say "not available". They are never quietly kept in a file instead |
 
-**Don't set `SUPABASE_PUBLISHABLE_KEY` online yet.** Saving trips is not connected
-to the new tables until Phase 3C-3, and the page has no Google button or "check
-your email" message until Phase 3C-4.
+**Don't set `SUPABASE_PUBLISHABLE_KEY` online yet.** The page has no Google button
+or "check your email" message until Phase 3C-4, and nothing has met the real
+service yet.
 
 ## What is done, and what isn't
 
@@ -19,7 +19,7 @@ your email" message until Phase 3C-4.
 |---|---|---|---|
 | Email sign-in and its errors | Yes | Yes | Yes |
 | Email sign-up ("check your email") | Yes | Yes | Yes, and it needs a domain and Resend |
-| Email confirmation page (`/auth/confirm`) | **No**: needs a decision, see below | No | Yes |
+| Email confirmation page (`/auth/confirm`) | Yes | Yes | Yes, and it needs the email template below |
 | "Forgot password" | **No**: needs email | No | Yes |
 | Google sign-in with PKCE and state | Yes | Yes | **Yes, with a real Google account** |
 | HttpOnly cookies | Yes | Yes | Yes, on a Vercel preview |
@@ -27,7 +27,9 @@ your email" message until Phase 3C-4.
 | Signing out | Yes | Yes | Yes |
 | Deleting an account | Yes | Yes | Yes: deleting with an `sb_secret_` key is unproven |
 | Protection from other websites (CSRF) | Yes | Yes | No, it doesn't involve Supabase |
-| Trips and profiles in the new tables | **No**: Phase 3C-3 | No | Yes |
+| Names from `profiles` | Yes | Yes | Yes, including a real sign-up creating the profile |
+| Trips with version checks, keeping both copies | Yes | Yes | **Yes: truly parallel saves in real Postgres** |
+| Retrying saves, lost answers, deleted trips | Yes | Yes (`frontend/tests`, 800 random runs) | Yes, with two real devices |
 | Google button, messages, hearts | **No**: Phase 3C-4 | No | Yes |
 
 The fake Supabase in `tests/test_auth.py` follows Supabase Auth's public source
@@ -58,6 +60,40 @@ works.**
 - **Deleting an account** asks for the password, or, for Google accounts, a Google
   sign-in within the last 10 minutes.
 
+- **Confirming an email.** The link opens a page that explains itself and has a
+  "Confirm my email" button. Opening it changes nothing, so an email scanner can't
+  use the link up. Pressing the button confirms the address but doesn't sign anyone
+  in (the session Supabase offers is ended at once), so a link sent by an attacker
+  can't sign someone in to the attacker's account. A link works once.
+
+## How trips stay safe
+
+- Flask asks the database with the person's **own** token, so Row Level Security
+  applies. Each request also names the owner. The secret key has no rights here.
+- The page sends `X-Trip-Version` with every save and deletion: `new`, or the
+  version it started from and the id of the save that made it, like `3/abc123`. The
+  id matters because a trip that is deleted and made again starts at version 1 again.
+
+| Answer | Meaning | What the page does |
+|---|---|---|
+| 200 + `version` | Saved (or the same save arrived twice) | Remembers the version |
+| 409 `conflict` + the account's copy | It changed on another device | Keeps both, labelled "(conflicting copy)" |
+| 410 `deleted` | It was deleted on another device | Keeps unsaved work as "(restored copy)" |
+| 413 `too_big`, 422 `bad_trip`, 422 `trip_limit` | It can't be saved as it is | Keeps it here, saves the others, and waits for a change |
+| 428 `version_needed` | An out-of-date page | Reload |
+| 429, 5xx, no answer | Not now | Tries again after 15 seconds, then longer each time, up to 5 minutes |
+
+- **Lost answers.** Each save has an id, noted in the browser before it's sent. If the
+  account's copy carries one of those ids, the save had worked: no second copy.
+- **Automatic additions** (the planner adds missing meals when a trip opens) don't count as
+  a change. They're saved with the person's next edit.
+- **Two people, one browser.** If a sign-in runs out and someone else signs in, the
+  first person's unsaved trips are put aside on that device until they return.
+- **Known limits.** Trips kept in a browser from before this version have no version
+  number, so the first time they meet a changed copy both are kept. All of a person's
+  trips are sent in one answer; Vercel allows about 4.5 MB, so an account with very
+  many large trips could reach that. Loading them one by one would fix it.
+
 ## Settings needed on the test project, before trying it for real
 
 These are done by hand in the dashboards. Never put a key in this file or in chat.
@@ -71,21 +107,38 @@ These are done by hand in the dashboards. Never put a key in this file or in cha
    `https://YOUR-SITE/auth/callback?state=*`. An entry ending in `/**` already
    covers it, and addresses on the Site URL's own host are always accepted.
 3. Email confirmation stays **on**.
+4. When email is set up, the "Confirm signup" template must link to our page:
+   `{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=email`
 
-## Decisions still open
+## Supabase's limits and our shared address (decide before launch)
 
-1. **The confirmation link.** The plan was that opening the link in the email signs
-   the person in. Two problems turned up: email scanners open links by themselves
-   and would use up the one-time link, and an attacker could send someone a link
-   that signs them in to the *attacker's* account. Recommended instead: the link
-   opens a page with a "Confirm my email" button, and then the person signs in as
-   usual. Not built until it's agreed.
-2. **Supabase's limits count our server as one visitor.** Supabase allows about 150
-   token requests per 5 minutes from one address, and every visitor reaches it
-   through our server. That's fine for testing, but a busy site could hit it.
-   Supabase has a setting, "IP address forwarding", that fixes it, but it requires
-   the *secret* key on sign-in requests. The approved design uses the publishable
-   key there, so this needs a decision before launch.
+Supabase Auth counts some requests per internet address. Every visitor reaches it
+through our server, so they all share one allowance. From its documentation and
+source code (December 2026):
+
+| Request | Allowance per address | When we send it |
+|---|---|---|
+| Sign in, renew a token, finish Google | 150 per 5 minutes, at most about 30 at the same moment | Each sign-in, and about once an hour per active person |
+| Sign up | 30 per 5 minutes | Each new account |
+| Confirm an email | 30 per 5 minutes | Each confirmation |
+| "Whose token is this?", sign out | Not limited by address | Each account request |
+
+150 per 5 minutes is 1,800 an hour: roughly **900 people active in the same hour**
+if each signs in and renews once. A sudden rush of more than 30 in a moment would hit
+it earlier. For testing and a small launch it's enough. If it is reached, people who
+are signed in keep working while their token is still good, and others see "too many
+tries, please wait": nobody is signed out.
+
+| Option | Good | Not so good |
+|---|---|---|
+| A. Leave it | Nothing to do; strongest protection | Could refuse real people on a busy day |
+| B. Raise the limits in Supabase's dashboard | One setting; no code; sign-in design unchanged | Supabase's own guard against password guessing gets weaker. Ours stays: 10 tries per visitor per 15 minutes (`limits.py`) |
+| C. Longer-lasting access tokens (for example 2 hours) | Fewer renewals; signing out still works at once, as we check each request | Doesn't help with many sign-ins; a stolen token lasts longer if used directly on the database |
+| D. "IP address forwarding" | Supabase counts each visitor separately: the proper fix | Needs the **secret** key on sign-in requests, which the approved design doesn't allow. A wrongly trusted address would let someone dodge the limits. Needs its own security review |
+| E. Let the browser talk to Supabase directly | Each visitor has their own address | Page scripts would hold the tokens. Not acceptable |
+
+Recommended: **A** while testing, **B** before a public launch, and a security review
+of **D** only if the site grows past that. Nothing has been changed.
 
 ## Moving the live site safely
 
@@ -93,7 +146,7 @@ The original accounts (`people.py`) keep working until this is finished. Without
 Supabase settings, Render keeps them in a file that is wiped at every restart, so
 **they must not be the final account system.**
 
-1. Finish 3C-3 and 3C-4, then test everything on `driftwise-preview` with two real
+1. Finish 3C-4, then test everything on `driftwise-preview` with two real
    accounts.
 2. Find out whether the live site has accounts worth keeping (Render → Environment:
    is `SUPABASE_URL` set? If not, accounts are in the temporary file).

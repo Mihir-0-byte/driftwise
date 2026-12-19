@@ -122,7 +122,7 @@ function Account({ onSky }: { onSky: boolean }) {
       </TLink>
     );
   }
-  const status = { idle: null, saving: [Loader2, "Saving your trips…"], saved: [Check, "Trips saved to your account"], offline: [CloudOff, "Offline: we'll save when you're back"] }[sync] as [typeof Check, string] | null;
+  const status = { idle: null, saving: [Loader2, "Saving your trips…"], saved: [Check, "Trips saved to your account"], offline: [CloudOff, "Not saved yet: we'll keep trying"], problem: [CloudOff, "One of your trips couldn't be saved"] }[sync] as [typeof Check, string] | null;
   const StatusIcon = status?.[0];
   return (
     <div ref={box} className="relative hidden sm:block">

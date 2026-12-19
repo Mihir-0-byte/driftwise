@@ -71,7 +71,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_opener = urllib.request.build_opener(_NoRedirects)
+opener = urllib.request.build_opener(_NoRedirects)
 
 
 def _call(method, path, body=None, token=None, admin=False):
@@ -84,7 +84,7 @@ def _call(method, path, body=None, token=None, admin=False):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(f"{url}/auth/v1/{path}", data=data, method=method, headers=headers)
     try:
-        with _opener.open(req, timeout=10) as response:
+        with opener.open(req, timeout=10) as response:
             raw = response.read().decode("utf-8")
         answer = json.loads(raw) if raw.strip() else {}
         if not isinstance(answer, dict):
@@ -183,6 +183,7 @@ def _start(answer):
     """Sign in with a token answer from Supabase. Returns the person."""
     tokens, person = _tokens(answer), _person(answer.get("user"))
     _write("auth", tokens)
+    g.auth_current = (person, answer["user"], tokens)
     return person
 
 
@@ -231,6 +232,10 @@ def _renew_or_end(old):
     """New tokens (and cookie), or None if the sign-in is over."""
     try:
         new = _renew(old)
+    except people.AccountError:
+        if old["e"] > time.time() + 5:
+            return old              # Supabase is busy or away, but this token still works
+        raise
     except Refused as e:
         if e.code == "refresh_token_already_used":
             # Another request may have just set a newer cookie: don't remove it
@@ -284,6 +289,12 @@ def current_person():
     return found[0] if found else None
 
 
+def current_token():
+    """The signed-in person's own access token, for asking the database as them."""
+    found = _current()
+    return found[2]["a"] if found else None
+
+
 # ---------------------------------------------------------------------------
 # 4. EMAIL AND PASSWORD
 # ---------------------------------------------------------------------------
@@ -313,6 +324,31 @@ def sign_up(body):
         _log("sign-up refused", e.code)
         raise people.AccountError("New accounts can't be created with an email address right now.", 503) from None
     return _start(answer) if answer.get("access_token") else None
+
+
+def link_ok(token_hash, kind):
+    """Does this look like a confirmation link's contents? (Nothing is used up yet.)"""
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{16,200}", token_hash or "", re.ASCII)) and kind in ("email", "signup")
+
+
+def confirm_email(token_hash, kind):
+    """Confirm an email address, after the person pressed the button. True if it
+    worked. It deliberately does NOT sign anyone in: otherwise a link sent by an
+    attacker could sign someone in to the attacker's account."""
+    if not link_ok(token_hash, kind):
+        return False
+    try:
+        answer = _call("POST", "verify", {"type": kind, "token_hash": token_hash})
+    except Refused as e:
+        if e.code not in ("otp_expired", "validation_failed", "user_not_found", "unknown"):
+            _log("confirming an email failed", e.code)
+        return False
+    # Supabase answers with a new session. We don't want it: end it at once.
+    try:
+        _call("POST", "logout?scope=local", token=str(answer["access_token"]))
+    except (KeyError, Refused, people.AccountError):
+        _log("an unused session wasn't ended", "after_confirming")   # (nobody has its tokens)
+    return True
 
 
 def sign_in(body):

@@ -21,22 +21,34 @@ export function replaceTrips(list: Trip[]) {
   if (!list.some((t) => t.id === activeId.get())) activeId.set(list[0]?.id ?? null);
 }
 export const useActiveTripId = () => useStore(activeId);
+export const getActiveTrip = () => activeId.get();
 export const setActiveTrip = (id: string | null) => activeId.set(id);
 
+/** Marks a change. Always later than the last one, even twice in a millisecond or after the clock moves back. */
 function touch(t: Trip): Trip {
-  return { ...t, updatedAt: new Date().toISOString() };
+  const last = Date.parse(t.updatedAt) || 0;
+  return { ...t, updatedAt: new Date(Math.max(Date.now(), last + 1)).toISOString() };
 }
 
 export function saveTrip(trip: Trip) {
   trips.set((list) => {
     const i = list.findIndex((t) => t.id === trip.id);
-    const next = touch(trip);
+    const next = touch(i === -1 ? trip : { ...trip, sync: list[i].sync });
     return i === -1 ? [next, ...list] : list.map((t) => (t.id === trip.id ? next : t));
   });
 }
 
 export function updateTrip(id: string, change: (t: Trip) => Trip) {
-  trips.set((list) => list.map((t) => (t.id === id ? touch(change(t)) : t)));
+  trips.set((list) => list.map((t) => (t.id === id ? touch({ ...change(t), sync: t.sync }) : t)));
+}
+
+/**
+ * Something the planner adds by itself (like missing meals), not an edit by the
+ * person. It's saved along with their next edit, but doesn't count as a change:
+ * otherwise just opening a trip on two devices would look like a conflict.
+ */
+export function completeTrip(id: string, change: (t: Trip) => Trip) {
+  trips.set((list) => list.map((t) => (t.id === id ? { ...change(t), updatedAt: t.updatedAt, sync: t.sync } : t)));
 }
 
 export function deleteTrip(id: string) {
@@ -54,6 +66,9 @@ export function duplicateTrip(id: string) {
     days: original.days.map((d) => ({ ...d, id: uid(), activities: d.activities.map((a) => ({ ...a, id: uid() })) })),
     expenses: original.expenses.map((e) => ({ ...e, id: uid() })),
     createdAt: new Date().toISOString(),
+    saveId: undefined,
+    copyOf: undefined,
+    sync: undefined,
   };
   saveTrip(copy);
   return copy;

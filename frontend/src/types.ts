@@ -109,6 +109,25 @@ export interface Trip {
   stay?: Stay;
   createdAt: string;
   updatedAt: string;
+  /** Which save this copy came from (set when it's sent to the account) */
+  saveId?: string;
+  /** Set on a second copy made so that nothing is lost: the id of the trip it was split from */
+  copyOf?: string;
+  /** How this copy relates to the account (services/sync.ts). Only kept in this browser. */
+  sync?: TripSync;
+}
+
+export interface TripSync {
+  /** Whose account it belongs to */
+  owner: string;
+  /** The account's version it came from; 0 = never confirmed there; null = an account without versions */
+  v: number | null;
+  /** The id of the save that made that version ("" if it had none) */
+  base?: string;
+  /** `updatedAt` of the copy the account has */
+  at: string | null;
+  /** Saves sent without an answer yet */
+  sent: { id: string; at: string }[];
 }
 
 export interface BudgetBreakdown {

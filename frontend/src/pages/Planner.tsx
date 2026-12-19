@@ -5,7 +5,7 @@ import { BedDouble, ChevronRight, CalendarDays, Coins, Layers, Loader2, MapPin, 
 import type { Activity, Trip } from "../types";
 import {
   blankTripInput, budgetOf, createTrip, deleteActivity, emptyDays, deleteTrip, duplicateTrip, editTripDetails, newActivity,
-  setActiveTrip, suggestedDays, updateTrip, upsertActivity, useActiveTripId, useTrips, type TripInput,
+  setActiveTrip, suggestedDays, completeTrip, updateTrip, upsertActivity, useActiveTripId, useTrips, type TripInput,
 } from "../services/trips";
 import { findDestination } from "../data/destinations";
 import { findCountry } from "../data/countries";
@@ -66,8 +66,7 @@ export default function Planner() {
   // breakfast and lunch are part of every day: older trips (and edited days) get them added
   useEffect(() => {
     for (const t of trips) {
-      const fixed = tripWithMeals(t);
-      if (fixed !== t) updateTrip(t.id, () => fixed);
+      if (tripWithMeals(t) !== t) completeTrip(t.id, tripWithMeals);
     }
   }, [trips]);
   useEffect(() => {

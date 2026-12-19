@@ -19,6 +19,7 @@
 #   GET  /api/my/trips;  PUT/DELETE /api/my/trips/<id> -> the signed-in person's trips
 #   POST /api/me/delete {password} -> delete the account and all its trips
 #   GET  /auth/google, /auth/callback -> sign in with Google (auth.py)
+#   GET  /auth/confirm -> the page a confirmation email opens; its button POSTs back here
 #
 # Visitor counting: set GOATCOUNTER_CODE (your GoatCounter site code) and the
 # pages load GoatCounter's counter. Without it, nothing is counted or loaded.
@@ -66,6 +67,7 @@ load_env_file()   # before ai.py reads its settings
 
 from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory, session  # noqa: E402
 
+import html  # noqa: E402
 import re  # noqa: E402
 import urllib.parse  # noqa: E402
 
@@ -74,6 +76,7 @@ import auth  # noqa: E402
 import hosting  # noqa: E402
 import reviews  # noqa: E402
 import people  # noqa: E402
+import trips  # noqa: E402
 import guide  # noqa: E402
 import nearby  # noqa: E402
 from data import city_info, places  # noqa: E402
@@ -244,13 +247,13 @@ def review_error(err):
 
 def page(filename, folder=WEBSITE, status=200):
     """Send a page, with GoatCounter's counter added when GOATCOUNTER_CODE is set."""
-    html = (folder / filename).read_text(encoding="utf-8")
+    text = (folder / filename).read_text(encoding="utf-8")
     code = os.environ.get("GOATCOUNTER_CODE", "").strip().lower()
     if re.fullmatch(r"[a-z0-9][a-z0-9-]{1,49}", code):
         tag = (f'<script data-goatcounter="https://{code}.goatcounter.com/count" '
                'async src="https://gc.zgo.at/count.js"></script>')
-        html = html.replace("<!-- analytics -->", tag, 1)
-    response = Response(html, mimetype="text/html", status=status)
+        text = text.replace("<!-- analytics -->", tag, 1)
+    response = Response(text, mimetype="text/html", status=status)
     response.headers["Cache-Control"] = "no-cache"   # always check for a newer version
     return response
 
@@ -351,6 +354,7 @@ def account_error(err):
     body = {"error": str(err)}
     if err.code:
         body["code"] = err.code
+    body.update(getattr(err, "extra", {}))   # (a conflict carries the account's copy: trips.py)
     return jsonify(body), err.status
 
 
@@ -400,7 +404,7 @@ def signed_in_person():
     if not accounts_work():
         return None
     if use_supabase():
-        return auth.current_person()
+        return auth.current_person()      # (checked with Supabase on every request)
     person = people.get_person(session.get("person"))
     if not person:
         session.pop("person", None)
@@ -416,6 +420,8 @@ def start_session(person):
 @app.get("/api/me")
 def me():
     person = signed_in_person()
+    if person and use_supabase():
+        person = trips.with_profile(person, auth.current_token())
     response = jsonify(person=people.public(person) if person else None)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -443,7 +449,7 @@ def log_in():
     accounts_ready()
     people.check_limit("login", visitor_id(), 10, 900)
     if use_supabase():
-        return jsonify(person=auth.sign_in(body))
+        return jsonify(person=trips.with_profile(auth.sign_in(body), auth.current_token()))
     person = people.sign_in(body)
     start_session(person)
     return jsonify(person=person)
@@ -482,6 +488,60 @@ def google_callback():
     return response
 
 
+def confirm_page(title, text, action, status=200):
+    page_text = (WEBSITE / "confirm.html").read_text(encoding="utf-8")
+    for mark, value in (("title", title), ("text", text), ("action", action)):
+        page_text = page_text.replace(f"<!-- {mark} -->", value, 1)
+    response = Response(page_text, mimetype="text/html", status=status)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "same-origin"   # (the link holds a one-time code; the form still needs an Origin)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                                                   "base-uri 'none'; frame-ancestors 'none'")
+    return response
+
+
+SIGN_IN_LINK = '<a class="go" href="/login?mode=signin">Go to sign in</a>'
+
+
+def confirm_failed():
+    return confirm_page("This link doesn't work any more", "It may have been used already, or be too old. If you've already "
+                        "confirmed your email, just sign in. Otherwise, create your account again to get a new link.", SIGN_IN_LINK, 400)
+
+
+@app.get("/auth/confirm")
+def confirm_email_page():
+    """The address in a confirmation email. Opening it changes nothing, so an email
+    scanner that follows links can't use the link up: the person presses the button."""
+    if not (accounts_work() and use_supabase()):
+        return redirect("/login?problem=unavailable", 303)
+    token_hash, kind = request.args.get("token_hash", ""), request.args.get("type", "")
+    if not auth.link_ok(token_hash, kind):
+        return confirm_failed()
+    return confirm_page("Confirm your email", "Press the button to confirm that this email address is yours and finish creating your "
+                        "Driftwise account. You can then sign in. If you didn't ask for an account, just close this page.",
+                        '<form method="post" action="/auth/confirm">'
+                        f'<input type="hidden" name="token_hash" value="{html.escape(token_hash)}">'
+                        f'<input type="hidden" name="type" value="{html.escape(kind)}">'
+                        '<button type="submit">Confirm my email</button></form>')
+
+
+@app.post("/auth/confirm")
+def confirm_email():
+    if not from_our_pages():
+        raise people.AccountError("That request came from another website.", 403)
+    if not (accounts_work() and use_supabase()):
+        return redirect("/login?problem=unavailable", 303)
+    try:
+        people.check_limit("confirm", visitor_id(), 10, 900)
+        worked = auth.confirm_email(request.form.get("token_hash"), request.form.get("type"))
+    except people.AccountError as e:
+        return confirm_page("Please try again", html.escape(str(e)), SIGN_IN_LINK, e.status)
+    if not worked:
+        return confirm_failed()
+    return confirm_page("Your email is confirmed", "Thank you. Now sign in with your email and password.", SIGN_IN_LINK)
+
+
 @app.post("/api/me/delete")
 def delete_me():
     body = account_body()
@@ -504,18 +564,14 @@ def require_person():
     return person
 
 
-def trips_ready():
-    """people.py keeps trips in the old tables; the new ones arrive in Phase 3C-3.
-    Until then, say so rather than mix the two systems."""
-    if use_supabase():
-        raise people.AccountError("Saving trips to your account isn't ready yet.", 503, "trips_not_ready")
-
-
 @app.get("/api/my/trips")
 def my_trips():
     person = require_person()
-    trips_ready()
-    response = jsonify(trips=people.list_trips(person["id"]))
+    if use_supabase():
+        found, versions = trips.list_trips(person["id"], auth.current_token())
+        response = jsonify(trips=found, versions=versions)
+    else:
+        response = jsonify(trips=people.list_trips(person["id"]))
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -524,7 +580,9 @@ def my_trips():
 def save_my_trip(trip_id):
     body = account_body()
     person = require_person()
-    trips_ready()
+    if use_supabase():
+        base = trips.parse_version(request.headers.get("X-Trip-Version"))
+        return jsonify(ok=True, version=trips.save_trip(person["id"], trip_id, body, base, auth.current_token()))
     people.save_trip(person["id"], trip_id, body)
     return jsonify(ok=True)
 
@@ -533,7 +591,10 @@ def save_my_trip(trip_id):
 def delete_my_trip(trip_id):
     account_body()
     person = require_person()
-    trips_ready()
+    if use_supabase():
+        base = trips.parse_version(request.headers.get("X-Trip-Version"))
+        trips.delete_trip(person["id"], trip_id, base, auth.current_token())
+        return jsonify(ok=True)
     people.delete_trip(person["id"], trip_id)
     return jsonify(ok=True)
 

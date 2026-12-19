@@ -18,7 +18,7 @@
 #     is switched on there (see hosting.py).
 #
 # When SUPABASE_PUBLISHABLE_KEY is set, signing in is done by auth.py (Supabase
-# Auth) instead, and the people table and passwords here aren't used.
+# Auth) and trips are kept by trips.py. The tables and passwords here aren't used.
 #
 # Rate limits (sign-in, sign-up, deleting) are counted by limits.py, shared
 # through Supabase when it's set up.
@@ -300,9 +300,9 @@ def save_trip(person_id, trip_id, trip):
         raise AccountError("That trip can't be saved.")
     raw = json.dumps(trip, ensure_ascii=False, separators=(",", ":"))
     if len(raw.encode("utf-8")) > MAX_TRIP_BYTES:
-        raise AccountError("That trip is too big to save.", 413)
+        raise AccountError("That trip is too big to save.", 413, "too_big")
     if not _has_trip(person_id, trip_id) and _count_trips(person_id) >= MAX_TRIPS:
-        raise AccountError(f"You can keep up to {MAX_TRIPS} trips. Delete one to save another.", 409)
+        raise AccountError(f"You can keep up to {MAX_TRIPS} trips. Delete one to save another.", 422, "trip_limit")
     if _supabase()[0]:
         _request("POST", "trips?on_conflict=person_id,id",
                  {"person_id": person_id, "id": trip_id, "data": trip, "updated_at": _now()},

@@ -13,6 +13,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import secrets
 import sys
 import threading
@@ -39,9 +40,12 @@ class FakeAuth:
     one-use refresh tokens, PKCE, sessions that can be ended, and its error codes."""
 
     def __init__(self):
+        self.links = {}                     # confirmation links: (token_hash, type) -> user id
         self.users, self.sessions, self.codes, self.refresh = {}, {}, {}, {}
         self.calls, self.rate, self.force = [], [], {}
         self.expires_in, self.reuse_seconds, self.refresh_delay = 3600, 10, 0
+        self.trips, self.profiles, self.rest_calls = [], {}, []
+        self.lose = []                      # (method, part of the path): do the work, then lose the answer
         self.lock = threading.Lock()
         fake = self
 
@@ -60,6 +64,12 @@ class FakeAuth:
                     time.sleep(fake.refresh_delay)
                 with fake.lock:
                     status, answer = fake.answer(self.command, path, query, body, token, self.headers.get("apikey"))
+                    lost = next((x for x in fake.lose if x[0] == self.command and x[1] in path), None)
+                    if lost:
+                        fake.lose.remove(lost)
+                if lost:
+                    self.close_connection = True
+                    return
                 raw = json.dumps(answer).encode() if answer is not None else b""
                 self.send_response(status)
                 if status == 302:
@@ -68,7 +78,7 @@ class FakeAuth:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            do_GET = do_POST = do_PUT = do_DELETE = handle_any
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
 
         class Server(ThreadingHTTPServer):
             request_queue_size = 64
@@ -87,6 +97,7 @@ class FakeAuth:
                 "email_confirmed_at": "2026-12-01T00:00:00Z" if confirmed else None,
                 "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
         self.users[user["id"]] = user
+        self.profiles[user["id"]] = {"id": user["id"], "display_name": name}      # (the database trigger does this)
         return user
 
     def google(self, address, email):
@@ -134,6 +145,64 @@ class FakeAuth:
             return None, (403, {"error_code": "session_not_found"})
         return self.users[claims["sub"]], claims["session_id"]
 
+    # What signed-in people may write (migration 0005)
+    TRIP_COLUMNS = {"name", "destination", "country", "start_date", "end_date", "travellers", "budget", "currency", "data"}
+
+    def table(self, method, table, query, body, token, key):
+        """profiles and trips, following migrations 0001, 0002 and 0005: Row Level
+        Security, column rights, checks, the 200-trip limit and the version trigger."""
+        self.rest_calls.append((method, table, dict(query), key))
+        if key != PUBLISHABLE:
+            return 401, {"message": "Invalid API key"}
+        user, _ = self._who(token)
+        if not user:
+            return 401, {"code": "PGRST301", "message": "JWT"}
+        for prefix, forced in self.force.items():
+            if f"rest/{table}:{method}".startswith(prefix):
+                return forced
+        me = user["id"]
+        where = {k: v.removeprefix("eq.") for k, v in query.items() if k not in ("select", "order", "limit")}
+
+        def pick(rows):
+            return [{c: r[c] for c in query.get("select", "").split(",")} for r in rows][:int(query.get("limit", 1000))]
+        if table == "profiles" and method == "GET":
+            return 200, pick([p for p in self.profiles.values() if p["id"] == me and where.get("id", me) == p["id"]])
+        if table != "trips":
+            return 403, {"code": "42501", "message": "permission denied"}
+        base = where.pop("data->>saveId", None)
+        found = [t for t in self.trips if t["user_id"] == me and all(str(t[k]) == v for k, v in where.items())
+                 and (base is None or t["data"].get("saveId") == (None if base == "is.null" else base))]
+        if method == "GET":
+            return 200, pick(sorted(found, key=lambda t: t["updated_at"], reverse=True))
+        if method == "DELETE":
+            self.trips = [t for t in self.trips if not any(t is f for f in found)]
+            return 200, pick(found)
+        if set(body) - self.TRIP_COLUMNS - ({"client_id"} if method == "POST" else set()):
+            return 403, {"code": "42501", "message": "permission denied"}
+        ok = (1 <= len(body["name"]) <= 120 and len(body["destination"]) <= 120 and len(body["country"]) <= 80
+              and (body["travellers"] is None or 1 <= body["travellers"] <= 99) and (body["budget"] is None or body["budget"] >= 0)
+              and (body["currency"] is None or re.fullmatch("[A-Z]{3}", body["currency"])) and isinstance(body["data"], dict)
+              and not (body["start_date"] and body["end_date"] and body["end_date"] < body["start_date"])
+              and len(json.dumps(body["data"], ensure_ascii=False).encode("utf-8", "replace")) <= 500_000)
+        if "\\u0000" in json.dumps(body):
+            return 400, {"code": "22P05", "message": "unsupported Unicode escape sequence"}
+        body = {**body, "data": json.loads(json.dumps(body["data"], sort_keys=True))}        # (jsonb reorders the keys)
+        if method == "PATCH":
+            if found and not ok:
+                return 400, {"code": "23514", "message": "check constraint"}
+            for t in found:
+                t.update(body, version=t["version"] + 1, updated_at=time.time())
+            return 200, pick(found)
+        if sum(t["user_id"] == me for t in self.trips) >= 200:          # the trigger runs before the unique index is checked
+            return 400, {"code": "P0001", "message": "trip limit reached"}
+        if not ok:
+            return 400, {"code": "23514", "message": "check constraint"}
+        if any(t["user_id"] == me and t["client_id"] == body["client_id"] for t in self.trips):
+            return 409, {"code": "23505", "message": "duplicate key"}
+        row = {**body, "user_id": me, "version": 1, "updated_at": time.time()}
+        self.trips.append(row)
+        return 201, pick([row])
+
     def answer(self, method, path, query, body, token, key):
         if path.startswith("/rest/v1/rate_events"):
             if key != SECRET:
@@ -142,6 +211,8 @@ class FakeAuth:
                 self.rate.append({**body, "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())})
                 return 201, None
             return 200, [r for r in self.rate if "eq." + r["kind"] == query.get("kind") and "eq." + r["who"] == query.get("who")][:int(query.get("limit", 1000))]
+        if path.startswith("/rest/v1/"):
+            return self.table(method, path.removeprefix("/rest/v1/"), query, body, token, key)
         path = path.removeprefix("/auth/v1/")
         grant = query.get("grant_type", "")
         self.calls.append((method, f"{path}:{grant}" if grant else path, key, body))
@@ -151,6 +222,12 @@ class FakeAuth:
         if key != (SECRET if path.startswith("admin/") else PUBLISHABLE):
             return 401, {"message": "Invalid API key"}
 
+        if path == "verify":
+            user_id = self.links.pop((body["token_hash"], body["type"]), None)
+            if not user_id:
+                return 403, {"error_code": "otp_expired"}
+            self.users[user_id]["email_confirmed_at"] = "2026-12-20T00:00:00Z"
+            return self._issue(self.users[user_id], method="otp")
         if path == "signup":
             if any(u["email"] == body["email"] for u in self.users.values()):
                 return 200, {"id": str(uuid.uuid4()), "email": body["email"], "identities": []}   # hidden on purpose
@@ -198,8 +275,11 @@ class FakeAuth:
                 self.sessions = {k: s for k, s in self.sessions.items() if s["user"] != user["id"]}
             return 204, None
         if path.startswith("admin/users/") and method == "DELETE":
-            if self.users.pop(path.rsplit("/", 1)[1], None) is None:
+            gone = path.rsplit("/", 1)[1]
+            if self.users.pop(gone, None) is None:
                 return 404, {"error_code": "user_not_found"}
+            self.profiles.pop(gone, None)
+            self.trips = [t for t in self.trips if t["user_id"] != gone]          # on delete cascade
             return 200, {}
         return 404, {"error_code": "not_found"}
 
@@ -520,6 +600,12 @@ class Renewing(AuthBase):
         self.assertEqual(len({self.tokens(b)["r"] for b in browsers}), 1)
         self.assertIsNotNone(self.me(browsers[5]))
 
+    def test_a_token_that_still_works_is_used_when_supabase_is_busy(self):
+        self.edit_cookie(e=int(time.time()) + 30)
+        for forced in ((429, {}), (500, {})):
+            self.fake.force = {"token:refresh": forced}
+            self.assertIsNotNone(self.me(), forced)
+
     def test_failure_is_shared_with_waiting_requests(self):
         self.fake.refresh_delay = 0.3
         self.fake.force["token:refresh"] = (500, {})
@@ -610,7 +696,7 @@ class SignOut(AuthBase):
 class OtherWebsites(AuthBase):
     """CSRF: another website must not be able to change an account."""
     ROUTES = [("POST", "/api/signup"), ("POST", "/api/login"), ("POST", "/api/logout"), ("POST", "/api/me/delete"),
-              ("PUT", "/api/my/trips/t1"), ("DELETE", "/api/my/trips/t1")]
+              ("PUT", "/api/my/trips/t1"), ("DELETE", "/api/my/trips/t1"), ("POST", "/auth/confirm")]
 
     def test_every_account_route_is_covered(self):
         unsafe = {(m, r.rule.replace("<trip_id>", "t1")) for r in self.server.app.url_map.iter_rules()
@@ -690,13 +776,6 @@ class Identity(AuthBase):
         self.assertEqual(self.client.get("/api/my/trips").status_code, 401)
         self.assertEqual(self.post("/api/me/delete", {"password": PASSWORD}).status_code, 401)
         self.assertEqual(self.fake.calls, [])
-
-    def test_trips_wait_for_phase_3c3(self):
-        self.fake.add_user("asha@example.test")
-        self.login()
-        for r in (self.client.get("/api/my/trips"), self.client.put("/api/my/trips/t1", json={"id": "t1"}, headers=tb.ORIGIN),
-                  self.client.delete("/api/my/trips/t1", json={}, headers=tb.ORIGIN)):
-            self.assertEqual((r.status_code, r.get_json()["code"]), (503, "trips_not_ready"))
 
 
 class Deleting(AuthBase):
