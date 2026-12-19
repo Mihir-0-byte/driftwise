@@ -113,6 +113,8 @@ export interface Trip {
   saveId?: string;
   /** Set on a second copy made so that nothing is lost: the id of the trip it was split from */
   copyOf?: string;
+  /** Why: it changed on another device too, or it was deleted there */
+  copyWhy?: "conflict" | "deleted";
   /** How this copy relates to the account (services/sync.ts). Only kept in this browser. */
   sync?: TripSync;
 }

@@ -297,7 +297,7 @@ def a_real_file(folder):
 
 
 def route_requests():
-    """One request for every one of the 39 URL rules, and the codes that are right for it."""
+    """One request for every one of the 46 URL rules, and the codes that are right for it."""
     trip = {"id": "trip1", "name": "Test trip", "updatedAt": "2026-12-17T00:00:00Z", "days": []}
     areas = {"Ribeira": [{"name": "Ribeira Square", "type": "sightseeing", "cost": 0}]}
     return [
@@ -335,6 +335,13 @@ def route_requests():
         ("GET", "/auth/callback", None, {303}),
         ("GET", "/auth/confirm", None, {303}),
         ("POST", "/auth/confirm", {}, {303}),
+        ("GET", "/auth/reset", None, {303}),
+        ("POST", "/auth/reset", {}, {303}),
+        ("PUT", "/api/me", {"name": "Test"}, {404, 503}),
+        ("POST", "/api/password/forgot", {"email": "t@example.test"}, {404, 503}),
+        ("GET", "/api/my/favorites", None, {404, 503}),
+        ("PUT", "/api/my/favorites/kyoto", {}, {404, 503}),
+        ("DELETE", "/api/my/favorites/kyoto", {}, {404, 503}),
         ("GET", "/api/my/trips", None, {200, 503}),
         ("PUT", "/api/my/trips/trip1", trip, {200, 503}),
         ("DELETE", "/api/my/trips/trip1", {}, {200, 503}),
@@ -345,11 +352,11 @@ def route_requests():
 
 
 class RouteInventory(Base):
-    def test_inventory_has_39_rules(self):
+    def test_inventory_has_46_rules(self):
         server = load_backend(LOCAL, self.tmp)
         rules = list(server.app.url_map.iter_rules())
-        self.assertEqual(len(rules), 39)
-        self.assertEqual(len([r for r in rules if r.rule.startswith("/api/")]), 18)
+        self.assertEqual(len(rules), 46)
+        self.assertEqual(len([r for r in rules if r.rule.startswith("/api/")]), 23)
         covered = set()
         for method, path, *_ in route_requests():
             adapter = server.app.url_map.bind("localhost")
@@ -557,7 +564,7 @@ class SupabaseErrors(Base):
             r = client.post("/api/signup", json=self.SIGNUP, headers=ORIGIN)
             self.assertEqual(r.status_code, 503)
             self.assertIn("aren't set up", r.get_json()["error"])
-            self.assertEqual(client.get("/api/me").get_json(), {"person": None})
+            self.assertIsNone(client.get("/api/me").get_json()["person"])
             self.assertEqual(client.get("/api/my/trips").status_code, 503)
             self.assertEqual(client.get("/api/reviews").get_json()["count"], 0)
             self.assertEqual(client.post("/api/reviews", json={"rating": 5, "text": "A lovely planner to use."}).status_code, 503)
@@ -818,7 +825,7 @@ class DatabaseSafety(Base):
         client = self._with_test_project(RENDER, True)
         self.assertEqual(client.post("/api/signup", json=SupabaseErrors.SIGNUP, headers=ORIGIN).status_code, 503)
         self.assertEqual(client.post("/api/reviews", json=Reviews.REVIEW).status_code, 503)
-        self.assertEqual(client.get("/api/me").get_json(), {"person": None})
+        self.assertIsNone(client.get("/api/me").get_json()["person"])
         self.assertEqual(client.get("/api/reviews").get_json()["count"], 0)
         self.assertEqual(self.fake.requests, [])
         self.assertFalse((pathlib.Path(self.tmp) / "people.db").exists())

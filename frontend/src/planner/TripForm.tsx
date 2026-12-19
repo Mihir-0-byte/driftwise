@@ -9,6 +9,7 @@ import { DESTINATIONS } from "../data/destinations";
 import { dayCount, money } from "../lib/format";
 import { findPlaces, type FoundCity } from "../services/api";
 import { requireSignIn } from "../services/account";
+import { readSession, writeSession } from "../services/storage";
 import { COUNTRIES, type Country } from "../data/countries";
 import CountryPicker from "./CountryPicker";
 import { formatPop, searchCities, type City } from "../services/cities";
@@ -21,6 +22,17 @@ const VIBE_ICON: Record<string, LucideIcon> = {
 };
 import { convert, currencyList, currencyName, currencyOfCountry, loadRates, rateText, roundFor, useRates } from "../services/money";
 
+
+/** What was typed before leaving to sign in with Google, once. */
+export function takeDraft(): TripInput | null {
+  try {
+    const draft = JSON.parse(readSession("draft") ?? "null") as TripInput | null;
+    writeSession("draft", null);
+    return draft?.startDate ? draft : null;
+  } catch {
+    return null;
+  }
+}
 
 interface Props {
   initial: TripInput;
@@ -94,7 +106,12 @@ export default function TripForm({ initial, submitLabel, onSubmit, onCancel, onD
     if (days > 30) return setError("Trips can be up to 30 days long.");
     if (v.travellers < 1 || v.budget < 0) return setError("Use at least 1 traveller and a budget of 0 or more.");
     // anyone can fill in the form; making the itinerary needs an account (what they typed stays put)
-    if (buildPlan && !(await requireSignIn(`Sign in to plan ${v.destination.trim().split(",")[0]}`))) return;
+    if (buildPlan) {
+      writeSession("draft", JSON.stringify(v));       // (signing in with Google leaves this page)
+      const ok = await requireSignIn(`Sign in to plan ${v.destination.trim().split(",")[0]}`);
+      writeSession("draft", null);
+      if (!ok) return;
+    }
 
     const sample = DESTINATIONS.find((d) => d.name.toLowerCase() === v.destination.trim().toLowerCase());
     // no name field: a new trip is called after where it goes; an edited one keeps its name unless the place changed

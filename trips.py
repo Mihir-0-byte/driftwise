@@ -1,5 +1,5 @@
 # trips.py
-# Each person's profile and saved trips, in the Supabase tables made by
+# Each person's profile, saved trips and favourites, in the Supabase tables made by
 # supabase/migrations (used with auth.py; the original accounts use people.py).
 #
 #   - Every request uses the signed-in person's OWN token, so the database's Row
@@ -67,10 +67,10 @@ def _request(method, table, query, token, body=None):
         raise people.AccountError(DOWN, 503) from None
 
 
-def _problem(refused):
+def _problem(refused, message="That trip can't be saved.", code="bad_trip"):
     """The error to show for a refusal that isn't about versions."""
     if refused.code in BAD_TRIP:
-        return people.AccountError("That trip can't be saved.", 422, "bad_trip")
+        return people.AccountError(message, 422, code)
     print(f"trips.py: the database refused: {re.sub(r'[^A-Za-z0-9]', '?', refused.code)[:20]}", file=sys.stderr)
     return people.AccountError(DOWN, 503)
 
@@ -80,16 +80,37 @@ def _problem(refused):
 # ---------------------------------------------------------------------------
 
 def with_profile(person, token):
-    """The person, with the name from their profile. Sign-in still works if the
-    profile can't be read just now: then the name comes from Supabase Auth."""
+    """The person, with the name and home currency from their profile. Sign-in still
+    works if it can't be read just now: then the name comes from Supabase Auth."""
+    person = {**person, "currency": None}
     try:
-        rows = _request("GET", "profiles", {"select": "display_name", "id": f"eq.{person['id']}", "limit": "1"}, token)
+        rows = _request("GET", "profiles", {"select": "display_name,home_currency", "id": f"eq.{person['id']}", "limit": "1"}, token)
     except (_Refused, people.AccountError):
         return person
     if not rows:
         print("trips.py: an account has no profile row. Is migration 0001 applied?", file=sys.stderr)
         return person
-    return {**person, "name": str(rows[0].get("display_name") or "").strip() or person["name"]}
+    return {**person, "name": str(rows[0].get("display_name") or "").strip() or person["name"], "currency": rows[0].get("home_currency")}
+
+
+def edit_profile(person, body, token):
+    """Change the name and/or home currency. Returns the person as they are now."""
+    change = {}
+    if "name" in body:
+        change["display_name"] = people.clean_name(body["name"])
+    if "currency" in body:
+        if not isinstance(body["currency"], str) or not re.fullmatch(r"[A-Z]{3}", body["currency"], re.ASCII):
+            raise people.AccountError("Please choose a currency from the list.")
+        change["home_currency"] = body["currency"]
+    if not change:
+        raise people.AccountError("There's nothing to change.")
+    try:
+        rows = _request("PATCH", "profiles", {"id": f"eq.{person['id']}", "select": "display_name,home_currency"}, token, change)
+    except _Refused as e:
+        raise _problem(e, "Your profile couldn't be saved with that.", "bad_profile") from None
+    if not rows:
+        raise people.AccountError("Your profile couldn't be saved right now. Please try again later.", 503)
+    return {**person, "name": rows[0]["display_name"], "currency": rows[0]["home_currency"]}
 
 
 # ---------------------------------------------------------------------------
@@ -235,3 +256,47 @@ def delete_trip(person_id, trip_id, base, token):
         raise _problem(e) from None
     if now:
         raise Conflict(now)
+
+
+# ---------------------------------------------------------------------------
+# 3. FAVOURITES (the hearts in Explore)
+# ---------------------------------------------------------------------------
+# Adding one twice, or removing one that's gone, is fine: the page can safely
+# repeat a request whose answer got lost.
+
+def _place(place_id):
+    if not re.fullmatch(r"[a-z0-9-]{1,64}", place_id or "", re.ASCII):
+        raise people.AccountError("That place can't be saved.", 422, "bad_favorite")
+    return f"eq.{place_id}"
+
+
+def list_favorites(person_id, token):
+    try:
+        rows = _request("GET", "favorites", {"select": "destination_id", "user_id": f"eq.{person_id}",
+                                             "order": "created_at.asc", "limit": "500"}, token)
+        return [str(r["destination_id"]) for r in rows]
+    except _Refused as e:
+        raise _problem(e) from None
+    except (KeyError, TypeError):
+        raise people.AccountError(DOWN, 503) from None
+
+
+def add_favorite(person_id, place_id, token):
+    same = {"user_id": f"eq.{person_id}", "destination_id": _place(place_id), "select": "destination_id"}
+    try:
+        _request("POST", "favorites", {"select": "destination_id"}, token, {"destination_id": place_id})
+    except _Refused as e:
+        if e.code == "23505":
+            return                  # it's there already
+        if e.code == "P0001" and "limit" in e.message:
+            if _request("GET", "favorites", same, token):
+                return              # (a full account is told so even about one it already has)
+            raise people.AccountError("You can save up to 500 places. Remove one to add another.", 422, "favorite_limit") from None
+        raise _problem(e, "That place can't be saved.", "bad_favorite") from None
+
+
+def remove_favorite(person_id, place_id, token):
+    try:
+        _request("DELETE", "favorites", {"user_id": f"eq.{person_id}", "destination_id": _place(place_id), "select": "destination_id"}, token)
+    except _Refused as e:
+        raise _problem(e) from None

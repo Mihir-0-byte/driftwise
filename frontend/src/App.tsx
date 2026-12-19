@@ -7,6 +7,7 @@ import { TransitionLayer } from "./components/Transition";
 import Home from "./pages/Home";
 import { warmExplore } from "./explore/globe/textures";
 import SignInPrompt from "./components/SignInPrompt";
+import Notices from "./components/Notices";
 import { checkSession } from "./services/account";
 
 const Explore = lazy(() => import("./pages/Explore"));
@@ -45,6 +46,7 @@ export default function App() {
       </main>
       {pathname !== "/plan" && pathname !== "/login" && <Footer />}
       <SignInPrompt />
+      <Notices />
       <TransitionLayer />
     </>
   );

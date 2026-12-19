@@ -4,8 +4,12 @@ import type { Trip } from "../types";
 import Photo from "../components/Photo";
 import { budgetOf } from "../services/trips";
 import { money, prettyDate } from "../lib/format";
+import { usePerson, useTripProblems } from "../services/account";
+import { SyncStatus } from "../components/Nav";
 
 export default function SavedTrips({ trips, activeId, onOpen, onNew, onDelete, onHide }: { trips: Trip[]; activeId: string | null; onOpen: (id: string) => void; onNew: () => void; onDelete: (id: string) => void; onHide: () => void }) {
+  const problems = useTripProblems();
+  const person = usePerson();
   return (
     <nav aria-label="Saved trips" className="panel flex flex-col p-4 lg:h-[calc(100dvh-8rem)]">
       <div className="mb-3 flex items-center justify-between px-2">
@@ -35,7 +39,13 @@ export default function SavedTrips({ trips, activeId, onOpen, onNew, onDelete, o
                   <span className="absolute bottom-2 left-3 right-10 truncate text-sm font-semibold text-white">{t.name}</span>
                 </span>
                 <span className="relative block px-3 pb-3 pt-2.5">
-                  <span className="block truncate text-xs text-mute">{prettyDate(t.startDate)} · {t.days.length} days · {t.travellers} {t.travellers === 1 ? "person" : "people"}</span>
+                  {(t.copyWhy || problems[t.id]) && (
+                    <span className="mb-1.5 flex flex-wrap gap-1 text-[0.7rem] font-semibold">
+                      {t.copyWhy && <span className="rounded-full bg-ink px-2 py-0.5 text-paper">{t.copyWhy === "conflict" ? "Your version" : "Restored"}</span>}
+                      {problems[t.id] && <span className="rounded-full bg-sun-deep px-2 py-0.5 text-white" title={problems[t.id]}>Not in your account</span>}
+                    </span>
+                  )}
+                  <span className="block truncate text-xs text-mute">{prettyDate(t.startDate)} · {t.days.length} {t.days.length === 1 ? "day" : "days"} · {t.travellers} {t.travellers === 1 ? "person" : "people"}</span>
                   <span className="mt-2 flex items-center justify-between text-xs">
                     <span className="tabular-nums">{money(b.spent, t.currency)}</span>
                     <span className={`tabular-nums ${over ? "text-sun-deep" : "text-mute"}`}>{over ? "over budget" : `of ${money(b.total, t.currency)}`}</span>
@@ -57,6 +67,7 @@ export default function SavedTrips({ trips, activeId, onOpen, onNew, onDelete, o
           );
         })}
       </ul>
+      {person && <SyncStatus className="mt-3 px-2 text-xs text-mute" />}
       <button className="btn btn-sky mt-3 justify-center" onClick={onNew}><Plus size={16} aria-hidden="true" /><span>New trip</span></button>
     </nav>
   );

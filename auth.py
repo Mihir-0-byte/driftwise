@@ -40,6 +40,7 @@ SESSION_SECONDS = 30 * 24 * 3600    # stay signed in for 30 days after the last 
 FLOW_SECONDS = 10 * 60              # time to finish signing in with Google
 EARLY_SECONDS = 60                  # renew a token this long before it runs out
 FRESH_SECONDS = 10 * 60             # "you signed in with Google just now", for deleting an account
+STEADY_SECONDS = 1.5                # answers about emails always take at least this long
 MAX_COOKIE = 3900                   # browsers silently drop cookies over about 4096 bytes
 NEXT_PAGES = ("/", "/explore", "/plan", "/login")
 
@@ -101,7 +102,14 @@ def _call(method, path, body=None, token=None, admin=False):
             code = None
         raise Refused(str(code or "unknown")) from None
     except (OSError, ValueError):
-        raise people.AccountError(DOWN, 503) from None
+        raise people.AccountError(DOWN, 503, "unreachable") from None
+
+
+def _steady(started):
+    """Wait until STEADY_SECONDS have passed. Supabase only sends an email when the
+    account exists (or is new), which takes longer: without this, a stopwatch could
+    tell who has an account."""
+    time.sleep(max(0.0, started + STEADY_SECONDS - time.monotonic()))
 
 
 def _log(what, code):
@@ -289,6 +297,14 @@ def current_person():
     return found[0] if found else None
 
 
+def sign_in_methods():
+    """How the signed-in person can sign in: {"password": bool, "google": bool}."""
+    found = _current()
+    app_data = (found[1].get("app_metadata") if found else None) or {}
+    providers = app_data.get("providers") if isinstance(app_data, dict) else None
+    return {"password": "email" in (providers or []), "google": "google" in (providers or [])}
+
+
 def current_token():
     """The signed-in person's own access token, for asking the database as them."""
     found = _current()
@@ -307,6 +323,14 @@ def _password(value):
 
 
 def sign_up(body):
+    started = time.monotonic()
+    try:
+        return _sign_up(body)
+    finally:
+        _steady(started)
+
+
+def _sign_up(body):
     """Returns the person if they're signed in at once, or None if they must
     confirm their email first. An email that already has an account gets the same
     answer, so nobody can find out who uses Driftwise."""
@@ -326,9 +350,9 @@ def sign_up(body):
     return _start(answer) if answer.get("access_token") else None
 
 
-def link_ok(token_hash, kind):
-    """Does this look like a confirmation link's contents? (Nothing is used up yet.)"""
-    return bool(re.fullmatch(r"[A-Za-z0-9_-]{16,200}", token_hash or "", re.ASCII)) and kind in ("email", "signup")
+def link_ok(token_hash, kind, kinds=("email", "signup")):
+    """Does this look like an email link's contents? (Nothing is used up yet.)"""
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{16,200}", token_hash or "", re.ASCII)) and kind in kinds
 
 
 def confirm_email(token_hash, kind):
@@ -349,6 +373,68 @@ def confirm_email(token_hash, kind):
     except (KeyError, Refused, people.AccountError):
         _log("an unused session wasn't ended", "after_confirming")   # (nobody has its tokens)
     return True
+
+
+def forgot_password(value):
+    """Ask Supabase to email a link for choosing a new password. The page always gets
+    the same answer, whether or not the account exists. (Supabase's "too many" and
+    "couldn't send" errors only happen for real accounts, so they're only logged.)"""
+    email, started = people.clean_email(value), time.monotonic()
+    try:
+        _call("POST", "recover", {"email": email})
+    except Refused as e:
+        _log("a password email was refused", e.code)
+    except people.AccountError as e:
+        if e.code == "unreachable":
+            raise
+        _log("a password email wasn't sent", str(e.status))
+    finally:
+        _steady(started)
+
+
+def new_password(token_hash, value):
+    """Choose a new password with the link from the email. Returns None when it
+    worked, or what's wrong: "link" (used, too old or made up), "weak" or "same".
+
+    The link works once. If the password itself is refused, the person can try
+    another without a new link: the link's short session waits in an HttpOnly
+    cookie for a few minutes. It never signs anyone in to the site."""
+    password = _password(value)
+    if token_hash:
+        if not link_ok(token_hash, "recovery", ("recovery",)):
+            return "link"
+        try:
+            token = str(_call("POST", "verify", {"type": "recovery", "token_hash": token_hash}).get("access_token") or "")
+        except Refused as e:
+            if e.code not in ("otp_expired", "validation_failed", "user_not_found"):
+                _log("a password link was refused", e.code)
+            return "link"
+    else:
+        token = (_read("reset", FLOW_SECONDS, {"a"}) or {}).get("a", "")
+    if not token:
+        return "link"
+    _write("reset", {"a": token})
+    try:
+        _call("PUT", "user", {"password": password}, token=token)
+    except Refused as e:
+        if e.code == "same_password":
+            return "same"
+        if e.code == "weak_password":
+            return "weak"
+        if e.code in SESSION_OVER:
+            _write("reset", None)
+            return "link"
+        _log("a new password was refused", e.code)
+        raise people.AccountError(DOWN, 503) from None
+    # Whoever knew the old password is signed out everywhere, this browser included
+    _write("reset", None)
+    _write("auth", None)
+    g.auth_current = None
+    try:
+        _call("POST", "logout?scope=global", token=token)
+    except (Refused, people.AccountError):
+        _log("signing out everywhere failed", "after_new_password")
+    return None
 
 
 def sign_in(body):
@@ -464,14 +550,13 @@ def delete_account(password):
     found = _current()
     if not found:
         raise people.AccountError("Please sign in first.", 401)
-    person, user, tokens = found
+    person, _, tokens = found
     if password:
         answer = _check_password(person["email"], str(password), "That password isn't right.")
         if _tokens(answer)["u"] != person["id"]:
             raise people.AccountError("That password isn't right.", 401)
     elif not _google_just_now(tokens):
-        app_data = user.get("app_metadata") if isinstance(user.get("app_metadata"), dict) else {}
-        if "google" in (app_data.get("providers") or []):
+        if sign_in_methods()["google"]:
             raise people.AccountError("To delete your account, sign in with Google again first, then delete it within 10 minutes.",
                                       403, "google_again")
         raise people.AccountError("That password isn't right.", 401)

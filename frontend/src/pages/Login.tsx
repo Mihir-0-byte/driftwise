@@ -1,11 +1,12 @@
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
-import { ArrowUpRight, Cloud, Loader2, LogOut, MapPinned, Trash2, Wallet } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, Cloud, Loader2, LogOut, MapPinned, TriangleAlert, Wallet } from "lucide-react";
 import AuthForm from "../components/AuthForm";
+import { DeleteAccount, Profile } from "../components/AccountSettings";
 import Photo from "../components/Photo";
 import TravelSky from "../planner/TravelSky";
-import { deleteAccount, signOut, usePerson } from "../services/account";
+import { signOut, usePerson } from "../services/account";
 
 const PERKS = [
   { icon: MapPinned, text: "Day-by-day plans for any city on Earth" },
@@ -13,13 +14,43 @@ const PERKS = [
   { icon: Cloud, text: "Your trips on every device" },
 ];
 
+/** ?problem=... from the server, when signing in with Google didn't work out */
+const PROBLEMS: Record<string, string> = {
+  cancelled: "Signing in with Google was cancelled. Nothing has changed.",
+  expired: "That took too long, or was already finished. Please try again.",
+  failed: "Signing in with Google didn't work. Please try again.",
+  confirm_email: "Please confirm your email address first: open the link we sent you.",
+  busy: "Too many tries. Please wait a few minutes and try again.",
+  unavailable: "Signing in isn't available right now. Please try again later.",
+};
+/** ?notice=... from the pages our emails open */
+const NOTICES: Record<string, string> = {
+  confirmed: "Your email is confirmed. Sign in to start planning.",
+  password: "Your password is changed. Sign in with the new one.",
+};
+
 /** /login: sign in or create an account. ?next=/plan sends you back afterwards. */
 export default function Login() {
   const person = usePerson();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const next = (params.get("next") ?? "/plan").startsWith("/") && !(params.get("next") ?? "").startsWith("//") ? params.get("next") ?? "/plan" : "/plan";
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [said, setSaid] = useState<{ ok: boolean; text: string } | null>(null);
+  // show the message once, then take it out of the address (so reloading doesn't repeat it)
+  useEffect(() => {
+    const problem = params.get("problem"), notice = params.get("notice");
+    if (!problem && !notice) return;
+    const text = problem ? PROBLEMS[problem] ?? PROBLEMS.failed : NOTICES[notice!];
+    if (text) setSaid({ ok: !problem, text });
+    setParams((p) => { p.delete("problem"); p.delete("notice"); return p; }, { replace: true });
+  }, [params, setParams]);
+  const leave = async () => {
+    setError("");
+    setBusy(true);
+    try { await signOut(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  };
 
   useEffect(() => {
     document.title = "Sign in: Driftwise";
@@ -73,67 +104,36 @@ export default function Login() {
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.2, duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
         >
-          {person ? (
+          {said && (
+            <p className={`mb-6 flex items-start gap-2.5 rounded-2xl border p-3.5 text-sm ${said.ok ? "border-line" : "border-sun-deep/40"}`} role={said.ok ? "status" : "alert"}>
+              {said.ok ? <CheckCircle2 size={17} className="mt-0.5 shrink-0" aria-hidden="true" /> : <TriangleAlert size={17} className="mt-0.5 shrink-0 text-sun-deep" aria-hidden="true" />}
+              <span>{said.text}</span>
+            </p>
+          )}
+          {person === undefined ? (
+            <p className="flex min-h-64 items-center justify-center gap-2.5 text-ink-2" role="status"><Loader2 size={18} className="animate-spin" aria-hidden="true" /> One moment…</p>
+          ) : person ? (
             <div>
               <span className="grid h-14 w-14 place-items-center rounded-full bg-ink text-xl font-semibold text-paper">{person.name.slice(0, 1).toUpperCase()}</span>
               <h2 className="mt-5 text-3xl">Hi, {person.name.split(" ")[0]}.</h2>
-              <p className="mt-2 text-ink-2">You're signed in as {person.email}.</p>
+              <p className="mt-2 break-words text-ink-2">You're signed in as {person.email}.</p>
               {error && <p className="mt-3 text-sm text-sun-deep" role="alert">{error}</p>}
               <div className="mt-7 flex flex-wrap gap-2">
                 <button className="btn btn-sun" onClick={() => navigate(next)}><span>Go to my trips</span><ArrowUpRight size={18} aria-hidden="true" /></button>
-                <button className="btn btn-line" onClick={() => signOut().catch((e) => setError((e as Error).message))}><LogOut size={16} aria-hidden="true" /><span>Sign out</span></button>
+                <button className="btn btn-line" disabled={busy} onClick={leave}>{busy ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <LogOut size={16} aria-hidden="true" />}<span>{busy ? "Signing out…" : "Sign out"}</span></button>
               </div>
-              <DeleteAccount />
+              <Profile key={person.id} person={person} />
+              <DeleteAccount person={person} />
             </div>
           ) : (
             <>
               <h2 className="mb-1 text-3xl">Welcome to Driftwise</h2>
               <p className="mb-7 text-ink-2">Create a free account, or sign in to see your trips.</p>
-              <AuthForm start={params.get("mode") === "signin" ? "in" : "up"} onDone={() => navigate(next)} />
+              <AuthForm key={params.get("mode")} start={params.get("mode") === "signin" ? "in" : params.get("mode") === "forgot" ? "forgot" : "up"} onDone={() => navigate(next)} next={next} />
             </>
           )}
         </motion.div>
       </section>
     </>
-  );
-}
-
-/** Delete the account: hidden behind a link, and the password is asked again. */
-function DeleteAccount() {
-  const [open, setOpen] = useState(false);
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  if (!open) {
-    return (
-      <button className="mt-8 flex items-center gap-1.5 text-sm text-mute underline-offset-4 hover:text-sun-deep hover:underline" onClick={() => setOpen(true)}>
-        <Trash2 size={14} aria-hidden="true" /> Delete my account
-      </button>
-    );
-  }
-  return (
-    <form
-      className="mt-8 rounded-2xl border border-sun-deep/40 p-4"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        setError("");
-        setBusy(true);
-        try { await deleteAccount(password); } catch (err) { setError((err as Error).message); setBusy(false); }
-      }}
-    >
-      <p className="font-semibold">Delete your account?</p>
-      <p className="mt-1 text-sm text-ink-2">Your account and every trip in it are deleted for good. This can't be undone.</p>
-      <label className="mt-4 block">
-        <span className="label">Type your password to confirm</span>
-        <input className="field" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" maxLength={128} />
-      </label>
-      {error && <p className="mt-2 text-sm text-sun-deep" role="alert">{error}</p>}
-      <div className="mt-4 flex flex-wrap gap-2">
-        <button type="submit" className="btn btn-sm justify-center bg-sun-deep text-white" disabled={busy || !password}>
-          {busy ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Trash2 size={15} aria-hidden="true" />}<span>Delete everything</span>
-        </button>
-        <button type="button" className="btn btn-line btn-sm" onClick={() => { setOpen(false); setPassword(""); setError(""); }}><span>Keep my account</span></button>
-      </div>
-    </form>
   );
 }

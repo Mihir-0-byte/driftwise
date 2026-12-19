@@ -9,7 +9,7 @@ import { resolve } from "node:path";
 // to ../site, where Flask (server.py) serves it so it keeps the visitor
 // counter, the "always check for a newer version" header and proper 404s.
 // On your computer and on Render, Flask serves both folders.
-// During development, /api calls are passed on to the Python server on port 5000.
+// During development, /api and /auth calls are passed on to the Python server on port 5000.
 const OUT = resolve(__dirname, "../public");
 const PAGE_DIR = resolve(__dirname, "../site");
 
@@ -33,6 +33,6 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    proxy: { "/api": "http://localhost:5000" },
+    proxy: { "/api": "http://localhost:5000", "/auth": "http://localhost:5000" },
   },
 });

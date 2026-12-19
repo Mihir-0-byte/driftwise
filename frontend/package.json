@@ -7,10 +7,10 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --test tests/sync.test.ts"
+    "test": "node --test tests/sync.test.ts tests/favsync.test.ts",
+    "test:ui": "node --test tests/ui.test.ts"
   },
   "dependencies": {
-    "@fontsource-variable/big-shoulders-display": "^5.3.1",
     "@fontsource-variable/dm-sans": "^5.3.1",
     "@fontsource/instrument-serif": "^5.3.1",
     "@gsap/react": "^2.1.2",

@@ -5,19 +5,20 @@ import { BedDouble, ChevronRight, CalendarDays, Coins, Layers, Loader2, MapPin, 
 import type { Activity, Trip } from "../types";
 import {
   blankTripInput, budgetOf, createTrip, deleteActivity, emptyDays, deleteTrip, duplicateTrip, editTripDetails, newActivity,
-  setActiveTrip, suggestedDays, completeTrip, updateTrip, upsertActivity, useActiveTripId, useTrips, type TripInput,
+  setActiveTrip, suggestedDays, completeTrip, keepCopy, updateTrip, upsertActivity, useActiveTripId, useTrips, type TripInput,
 } from "../services/trips";
 import { findDestination } from "../data/destinations";
 import { findCountry } from "../data/countries";
 import { findPlaces, track, type FoundCity } from "../services/api";
 import { fillDays, tripWithMeals } from "../services/autoplan";
+import { usePerson } from "../services/account";
 import { loadRates } from "../services/money";
 import { readJSON, writeJSON } from "../services/storage";
 import Photo from "../components/Photo";
 import Tilt from "../components/Tilt";
 import { DESTINATIONS } from "../data/destinations";
 import MapView, { type MapMarker } from "../components/MapView";
-import TripForm from "../planner/TripForm";
+import TripForm, { takeDraft } from "../planner/TripForm";
 import TripOverview from "../planner/TripOverview";
 import StayCard from "../planner/StayCard";
 import DayView from "../planner/DayView";
@@ -51,6 +52,7 @@ export default function Planner() {
   const [params, setParams] = useSearchParams();
   const trip = trips.find((t) => t.id === activeId) ?? trips[0] ?? null;
 
+  const signedIn = !!usePerson();
   const [form, setForm] = useState<FormState>(null);
   const [dayIndex, setDayIndex] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -89,6 +91,12 @@ export default function Planner() {
     else if (q) setForm({ mode: "new", initial: { ...blankTripInput(), destination: q, name: `${q} trip` } });
     if (from || q || c) setParams({}, { replace: true });
   }, [params, setParams]);
+
+  // back from signing in with Google: the trip form as it was
+  useEffect(() => {
+    const draft = takeDraft();
+    if (draft) setForm({ mode: "new", initial: draft });
+  }, []);
 
   useEffect(() => {
     if (trip && dayIndex >= trip.days.length) setDayIndex(Math.max(0, trip.days.length - 1));
@@ -202,6 +210,7 @@ export default function Planner() {
           variants={{ hidden: {}, shown: { transition: { staggerChildren: 0.12 } } }}
           className="min-w-0 space-y-6 [perspective:1600px]"
         >
+          {trip.copyWhy && <Rise><CopyNote trip={trip} other={trips.find((t) => t.id === trip.copyOf)} onDelete={() => setConfirmDelete(trip.id)} /></Rise>}
           <Rise><TripOverview
             trip={trip}
             onEdit={() => setForm({ mode: "edit", initial: { ...trip } })}
@@ -324,7 +333,7 @@ export default function Planner() {
           if (!gone) return null;
           return (
             <Modal title="Delete this trip?" onClose={() => setConfirmDelete(null)}>
-              <p className="text-ink/80">“{gone.name}” and all {gone.days.reduce((s, d) => s + d.activities.length, 0)} of its activities will be removed from this browser. This can't be undone.</p>
+              <p className="text-ink/80">“{gone.name}” and all {gone.days.reduce((s, d) => s + d.activities.length, 0)} of its activities will be removed {signedIn ? "from your account, on every device" : "from this browser"}. This can't be undone.</p>
               <div className="mt-8 flex justify-end gap-2">
                 <button className="btn btn-line" onClick={() => setConfirmDelete(null)}><span>Keep it</span></button>
                 <button className="btn btn-sky !bg-sun-deep" onClick={() => { deleteTrip(gone.id); setConfirmDelete(null); if (gone.id === trip.id) setDayIndex(0); }}><span>Delete trip</span></button>
@@ -334,6 +343,25 @@ export default function Planner() {
         })()}
       </AnimatePresence>
     </div>
+  );
+}
+
+/** On a second copy that was made so that nothing is lost: what happened, and what to do now. */
+function CopyNote({ trip, other, onDelete }: { trip: Trip; other?: Trip; onDelete: () => void }) {
+  return (
+    <section className="panel p-5" aria-label="About this copy">
+      <h2 className="font-sans text-base font-semibold tracking-normal">{trip.copyWhy === "conflict" ? "There are two versions of this trip" : "This trip was deleted on another device"}</h2>
+      <p className="mt-1 text-sm text-ink-2">
+        {trip.copyWhy === "conflict"
+          ? `It was changed here and on another device at the same time, so both are kept. This one is yours.${other ? ` “${other.name}” is the other one.` : ""} Compare them, then delete the one you don't need.`
+          : "You had changes here that weren't in your account yet, so they're kept in this copy. Keep it, or delete it if you don't need it."}
+      </p>
+      <div className="mt-4 flex flex-wrap gap-2">
+        {other && <button className="btn btn-line btn-sm" onClick={() => setActiveTrip(other.id)}><span>See the other one</span></button>}
+        <button className="btn btn-line btn-sm" onClick={() => keepCopy(trip.id)}><span>{other ? "Keep both" : "Keep it"}</span></button>
+        <button className="btn btn-line btn-sm" onClick={onDelete}><span>Delete this one</span></button>
+      </div>
+    </section>
   );
 }
 

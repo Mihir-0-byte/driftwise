@@ -139,8 +139,8 @@ sign-in cookie; changing it signs everyone out.
 
 ### Signing in with Supabase Auth and Google (not finished)
 
-The new account system is in `auth.py` (signing in, also with Google) and
-`trips.py` (profiles and saved trips). It's **switched off** unless
+The new account system is in `auth.py` (signing in, also with Google, and "forgot
+password") and `trips.py` (profiles, saved trips and favourites). It's **switched off** unless
 `SUPABASE_PUBLISHABLE_KEY` is set, so leave that empty for now. So far it has only
 been tested against a fake Supabase on one computer, never with the real service
 or a real Google account. `docs/ACCOUNTS.md` lists what is done, what still needs
@@ -150,7 +150,7 @@ testing, and how to move the live site over safely.
 |---|---|---|
 | `profiles` | Name, picture, home currency. Made automatically for each new account | Only its owner |
 | `trips` | Each saved trip, with a version number | Only its owner |
-| `favorites` | Saved hearts (not connected yet) | Only its owner |
+| `favorites` | The hearts in Explore | Only its owner |
 | `trip_ai_runs` | A record of AI plans (not used yet) | Its owner, to read |
 | `reviews`, `rate_events` | Reviews, and counts for the limits below | Only the server's secret key |
 
@@ -276,8 +276,9 @@ Environment variables (Vercel → Project → Settings → Environment Variables
 
 To check the backend before deploying: `python -m unittest discover -s tests -v`
 (it simulates Vercel's read-only disk and a Supabase database; nothing is sent
-anywhere). For the part that keeps trips in step between devices: `npm test` in
-`frontend/`.
+anywhere). In `frontend/`, `npm test` checks the part that keeps trips and hearts in
+step between devices, and `npm run test:ui` (after `npm run build`) tries the real pages
+in an invisible Edge, Chrome or Brave.
 
 ## Run the terminal planner
 

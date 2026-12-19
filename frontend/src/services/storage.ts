@@ -20,6 +20,19 @@ export function writeJSON<T>(key: string, value: T) {
   }
 }
 
+/** Small notes for this tab only, gone when it's closed (for example, what to do after coming back from Google) */
+export function readSession(key: string): string | null {
+  try { return sessionStorage.getItem(PREFIX + key); } catch { return null; }
+}
+
+export function writeSession(key: string, value: string | null) {
+  try {
+    if (value === null) sessionStorage.removeItem(PREFIX + key); else sessionStorage.setItem(PREFIX + key, value);
+  } catch {
+    /* ignore */
+  }
+}
+
 export function removeKey(key: string) {
   try {
     localStorage.removeItem(PREFIX + key);

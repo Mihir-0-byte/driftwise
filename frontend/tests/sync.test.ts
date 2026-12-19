@@ -57,7 +57,7 @@ class Server {
 class Device {
   storage: Record<string, string> = {};
   trips: Trip[] = [];
-  state = ""; copies: string[] = []; signedOut = 0;
+  state = ""; copies: string[] = []; kept: string[] = []; signedOut = 0;
   timers = new Map<number, () => void>(); lastWait = 0;
   fault: (method: string, path: string) => Fault = () => null;
   during: (() => void) | null = null;        // something that happens while a request is on its way
@@ -96,6 +96,7 @@ class Device {
       onState: (s) => { this.state = s; },
       onSignedOut: () => { this.signedOut++; },
       onCopy: (c, from, why) => { this.copies.push(`${why} ${from} ${c.name}`); },
+      onKept: (t) => { this.kept.push(t.name); },
       later: (run, ms) => { this.lastWait = ms; this.timers.set(++t, run); return t; },
       cancel: (n) => { this.timers.delete(n); },
     });
@@ -148,6 +149,7 @@ test("a conflict keeps both copies, clearly labelled", async () => {
   assert.deepEqual(b.trip(id).preferences, ["from A"], "the account's copy keeps its place");
   const second = b.trips.find((t) => t.id !== id)!;
   assert.deepEqual([second.preferences, second.copyOf], [["from B"], id]);
+  assert.equal(second.copyWhy, "conflict");
   assert.deepEqual(marks(server), ["from A", "from B"]);
   assert.deepEqual(b.copies, [`conflict ${id} Porto (conflicting copy)`]);
   a.load(); await a.signIn();
@@ -253,6 +255,7 @@ test("deleting a trip that was changed elsewhere keeps the changed one", async (
     if (reload) { b.load(); await b.signIn(); }
     await b.engine.flush();
     assert.deepEqual([b.names, marks(server), b.storage.trash], [["Porto"], ["new work"], "{}"]);
+    assert.deepEqual(b.kept, ["Porto"], "and the person is told");
   }
 });
 
@@ -332,7 +335,7 @@ test("at 200 trips the new one stays here, and is saved once there's room", asyn
   const { server, a, id } = await two();
   server.limit = 1;
   const extra = a.create("Extra"); await a.engine.flush();
-  assert.deepEqual([a.state, a.engine.waiting().trips], ["problem", [{ name: "Extra", reason: "You can keep up to 200 trips." }]]);
+  assert.deepEqual([a.state, a.engine.waiting().trips], ["problem", [{ id: extra, name: "Extra", reason: "You can keep up to 200 trips." }]]);
   a.remove(id); await a.engine.flush(); await a.engine.flush();
   assert.deepEqual([...server.account("asha").keys()], [extra]);
   assert.equal(a.state, "saved");
@@ -385,6 +388,13 @@ test("closing the tab sends what's left, and it counts as saved later", async ()
   a.load(); await new Promise((r) => setTimeout(r, 5));
   await a.signIn();
   assert.deepEqual([marks(server), a.copies, a.state], [["last words"], [], "saved"]);
+});
+
+test("coming back to the page fetches what changed elsewhere", async () => {
+  const { a, b, id } = await two();
+  a.edit(id, "a1"); await a.engine.flush();
+  b.engine.refresh(); assert.equal(b.lastWait, 0); await b.engine.flush();
+  assert.deepEqual([b.trip(id).preferences, b.copies], [["a1"], []]);
 });
 
 test("signing out clears this device", async () => {

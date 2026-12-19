@@ -24,6 +24,11 @@ const store = createStore<Rates>(
 );
 export const useRates = () => useStore(store);
 
+let home = "USD";
+/** The signed-in person's own currency, used for new trips */
+export const homeCurrency = () => (knows(home) ? home : "USD");
+export const setHomeCurrency = (currency: string | null | undefined) => { home = currency || "USD"; };
+
 let loading: Promise<Rates> | null = null;
 /** Fetch today's rates if ours are older than 6 hours. Never throws. */
 export function loadRates(): Promise<Rates> {

@@ -136,7 +136,7 @@ export default function Reel() {
     if (!canvas.current || !canUseWebGL()) return;
     let r: ReturnType<typeof startReelGL> = null;
     try {
-      r = startReelGL(canvas.current, videos.current as HTMLVideoElement[], gls.current, isLowPower() ? 1.25 : 1.75);
+      r = startReelGL(canvas.current, [...videos.current] as HTMLVideoElement[], gls.current, isLowPower() ? 1.25 : 1.75);
     } catch {
       r = null;
     }

@@ -39,6 +39,8 @@ export interface SyncDeps {
   onSignedOut(): void;
   /** A second copy was made so that nothing is lost. */
   onCopy(copy: Trip, originalId: string, reason: CopyReason): void;
+  /** A deletion wasn't done, because the trip was changed on another device meanwhile. */
+  onKept(trip: Trip): void;
   later(run: () => void, ms: number): number;
   cancel(timer: number): void;
 }
@@ -102,7 +104,7 @@ export function createSync(d: SyncDeps) {
   function copyOf(t: Trip, reason: CopyReason): Trip {
     const name = Object.values(LABEL).reduce((n, l) => (n.endsWith(l) ? n.slice(0, -l.length) : n), t.name);
     const { saveId: _, ...rest } = plain(t);
-    return { ...rest, id: d.newId(), name: name.slice(0, 120 - LABEL[reason].length) + LABEL[reason], copyOf: t.id, updatedAt: d.now() };
+    return { ...rest, id: d.newId(), name: name.slice(0, 120 - LABEL[reason].length) + LABEL[reason], copyOf: t.id, copyWhy: reason, updatedAt: d.now() };
   }
 
   /** Our copy becomes a second trip; the account's copy (if there still is one) takes its old place. */
@@ -188,16 +190,17 @@ export function createSync(d: SyncDeps) {
       else if (contents(l) === contents(r)) list.push(accept(r, v));
       else { list.push(accept(r, v)); keepBoth(l, "conflict"); }
     }
-    const bin = trash();
+    const bin = trash(), kept: Trip[] = [];
     for (const [id, [r, v]] of remote) {
       if (local.has(id)) continue;
       const mark = bin[id];
       if (mark && (!versioned || isBase(mark, r, v) || oursIn(mark, r))) setTrash(me, id, { v, base: r.saveId ?? "", sent: [] });   // still to be deleted
-      else { if (mark) setTrash(me, id, null); list.push(accept(r, v)); }      // changed elsewhere since: keep it
+      else { if (mark) { setTrash(me, id, null); kept.push(r); } list.push(accept(r, v)); }      // changed elsewhere since: keep it
     }
     for (const id of Object.keys(bin)) if (!remote.has(id)) setTrash(me, id, null);
     put(list.sort((a, b) => stamp(b).localeCompare(stamp(a))));
     copies.forEach((c) => d.onCopy(...c));
+    kept.forEach(d.onKept);
     pulled = true;
   }
 
@@ -266,6 +269,7 @@ export function createSync(d: SyncDeps) {
       }
       setTrash(me!, id, null);                                      // changed on another device since: keep it
       if (!find(id)) put([accept(err.trip, err.version), ...d.getTrips()]);
+      d.onKept(err.trip);
     }
   }
 
@@ -372,9 +376,11 @@ export function createSync(d: SyncDeps) {
       return flush();
     },
     online() { retry = FIRST_RETRY; schedule(0); },
+    /** See what changed on other devices. */
+    refresh() { if (owner) { pulled = false; schedule(0); } },
     /** What still isn't in the account, with the reason if the server refused it. */
     waiting() {
-      const trips = unsaved().map((t) => ({ name: t.name, reason: refused.get(t.id)?.at === stamp(t) ? refused.get(t.id)!.message : "" }));
+      const trips = unsaved().map((t) => ({ id: t.id, name: t.name, reason: refused.get(t.id)?.at === stamp(t) ? refused.get(t.id)!.message : "" }));
       return { trips, deletions: owner ? Object.keys(trash()).length : 0 };
     },
     /** Take every trip off this device (after signing out or deleting the account). */

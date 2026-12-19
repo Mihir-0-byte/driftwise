@@ -40,6 +40,9 @@ class FakeAuth:
     one-use refresh tokens, PKCE, sessions that can be ended, and its error codes."""
 
     def __init__(self):
+        self.emails, self.email_delay = [], 0
+        self.google_email = "gita@example.test"         # who Google says it is, when a browser visits
+        self.favorites = []                 # (user id, place)
         self.links = {}                     # confirmation links: (token_hash, type) -> user id
         self.users, self.sessions, self.codes, self.refresh = {}, {}, {}, {}
         self.calls, self.rate, self.force = [], [], {}
@@ -73,7 +76,7 @@ class FakeAuth:
                 raw = json.dumps(answer).encode() if answer is not None else b""
                 self.send_response(status)
                 if status == 302:
-                    self.send_header("Location", "http://127.0.0.1:9/stolen")
+                    self.send_header("Location", (answer or {}).get("location", "http://127.0.0.1:9/stolen"))
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -97,7 +100,7 @@ class FakeAuth:
                 "email_confirmed_at": "2026-12-01T00:00:00Z" if confirmed else None,
                 "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
         self.users[user["id"]] = user
-        self.profiles[user["id"]] = {"id": user["id"], "display_name": name}      # (the database trigger does this)
+        self.profiles[user["id"]] = {"id": user["id"], "display_name": name, "home_currency": "USD"}      # (the database trigger does this)
         return user
 
     def google(self, address, email):
@@ -167,6 +170,30 @@ class FakeAuth:
             return [{c: r[c] for c in query.get("select", "").split(",")} for r in rows][:int(query.get("limit", 1000))]
         if table == "profiles" and method == "GET":
             return 200, pick([p for p in self.profiles.values() if p["id"] == me and where.get("id", me) == p["id"]])
+        if table == "profiles" and method == "PATCH":
+            if set(body) - {"display_name", "home_currency"}:
+                return 403, {"code": "42501", "message": "permission denied"}
+            if len(body.get("display_name", "")) > 60 or not re.fullmatch("[A-Z]{3}", body.get("home_currency", "USD")):
+                return 400, {"code": "23514", "message": "check constraint"}
+            mine = [p for p in self.profiles.values() if p["id"] == me and where.get("id") == me]
+            for p in mine:
+                p.update(body)
+            return 200, pick(mine)
+        if table == "favorites":
+            mine = [{"user_id": u, "destination_id": d} for u, d in self.favorites
+                    if u == me and where.get("destination_id", d) == d and where.get("user_id", me) == me]
+            if method == "POST":
+                if set(body) != {"destination_id"}:
+                    return 403, {"code": "42501", "message": "permission denied"}
+                if sum(u == me for u, _ in self.favorites) >= 500:
+                    return 400, {"code": "P0001", "message": "favourite limit reached"}
+                if (me, body["destination_id"]) in self.favorites:
+                    return 409, {"code": "23505", "message": "duplicate key"}
+                self.favorites.append((me, body["destination_id"]))
+                return 201, [body]
+            if method == "DELETE":
+                self.favorites = [f for f in self.favorites if {"user_id": f[0], "destination_id": f[1]} not in mine]
+            return 200, pick(mine)
         if table != "trips":
             return 403, {"code": "42501", "message": "permission denied"}
         base = where.pop("data->>saveId", None)
@@ -211,6 +238,8 @@ class FakeAuth:
                 self.rate.append({**body, "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())})
                 return 201, None
             return 200, [r for r in self.rate if "eq." + r["kind"] == query.get("kind") and "eq." + r["who"] == query.get("who")][:int(query.get("limit", 1000))]
+        if path.startswith("/rest/v1/reviews") and key == SECRET and method == "GET":
+            return 200, []
         if path.startswith("/rest/v1/"):
             return self.table(method, path.removeprefix("/rest/v1/"), query, body, token, key)
         path = path.removeprefix("/auth/v1/")
@@ -219,6 +248,9 @@ class FakeAuth:
         for prefix, forced in self.force.items():
             if f"{path}:{grant}".startswith(prefix):
                 return forced
+        if path == "authorize":                 # (a page the browser visits, so without a key: Google says yes at once)
+            back = self.google("?" + urllib.parse.urlencode(query), self.google_email)
+            return 302, {"location": back.geturl()}
         if key != (SECRET if path.startswith("admin/") else PUBLISHABLE):
             return 401, {"message": "Invalid API key"}
 
@@ -227,7 +259,28 @@ class FakeAuth:
             if not user_id:
                 return 403, {"error_code": "otp_expired"}
             self.users[user_id]["email_confirmed_at"] = "2026-12-20T00:00:00Z"
-            return self._issue(self.users[user_id], method="otp")
+            return self._issue(self.users[user_id], method="recovery" if body["type"] == "recovery" else "otp")
+        if path == "recover":
+            user = next((u for u in self.users.values() if u["email"] == body["email"]), None)
+            if user:                        # (only real accounts get an email: that's why ours must hide any difference)
+                time.sleep(self.email_delay)
+                link = secrets.token_hex(16)
+                self.links[(link, "recovery")] = user["id"]
+                self.emails.append((user["email"], link))
+            return 200, {}
+        if path == "user" and method == "PUT":
+            user, rest = self._who(token)
+            if not user:
+                return rest
+            if body["password"] == user["password"]:
+                return 422, {"error_code": "same_password"}
+            if body["password"].startswith("password"):
+                return 422, {"error_code": "weak_password"}
+            user["password"] = body["password"]
+            if "email" not in user["app_metadata"]["providers"]:
+                user["app_metadata"]["providers"].append("email")
+            self.sessions = {k: s for k, s in self.sessions.items() if s["user"] != user["id"] or k == rest}
+            return 200, self._public(user)
         if path == "signup":
             if any(u["email"] == body["email"] for u in self.users.values()):
                 return 200, {"id": str(uuid.uuid4()), "email": body["email"], "identities": []}   # hidden on purpose
@@ -269,16 +322,16 @@ class FakeAuth:
             user, rest = self._who(token)
             if not user:
                 return rest
-            if query.get("scope", "global") == "local":
-                del self.sessions[rest]
-            else:
-                self.sessions = {k: s for k, s in self.sessions.items() if s["user"] != user["id"]}
+            scope = query.get("scope", "global")
+            self.sessions = {k: s for k, s in self.sessions.items() if s["user"] != user["id"]
+                             or (scope == "local" and k != rest) or (scope == "others" and k == rest)}
             return 204, None
         if path.startswith("admin/users/") and method == "DELETE":
             gone = path.rsplit("/", 1)[1]
             if self.users.pop(gone, None) is None:
                 return 404, {"error_code": "user_not_found"}
             self.profiles.pop(gone, None)
+            self.favorites = [f for f in self.favorites if f[0] != gone]
             self.trips = [t for t in self.trips if t["user_id"] != gone]          # on delete cascade
             return 200, {}
         return 404, {"error_code": "not_found"}
@@ -296,6 +349,7 @@ class AuthBase(tb.Base):
         self.addCleanup(quiet.__exit__, None, None, None)
         self.client = self.backend({**self.ENV, **KEYS, "SUPABASE_URL": self.fake.url})
         self.auth = sys.modules["auth"]
+        self.auth.STEADY_SECONDS = 0        # (only the test about it waits)
 
     @property
     def cookie_name(self):
@@ -336,7 +390,8 @@ class EmailSignIn(AuthBase):
         user = self.fake.add_user("asha@example.test")
         r = self.login("  ASHA@example.test ")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json(), {"person": {"id": user["id"], "name": "Asha", "email": "asha@example.test"}})
+        self.assertEqual(r.get_json(), {"person": {"id": user["id"], "name": "Asha", "email": "asha@example.test",
+                                                  "currency": "USD", "password": True, "google": False}})
         self.assertEqual(self.me()["id"], user["id"])
         session = next(iter(self.fake.sessions.values()))
         everything = r.get_data(as_text=True) + self.client.get("/api/me").get_data(as_text=True)
@@ -636,7 +691,7 @@ class Renewing(AuthBase):
     def test_ended_session_clears_the_cookie(self):
         self.fake.sessions.clear()
         r = self.client.get("/api/me")
-        self.assertEqual(r.get_json(), {"person": None})
+        self.assertIsNone(r.get_json()["person"])
         self.assertIn("Max-Age=0", r.headers["Set-Cookie"])
         self.assertIn("Secure", r.headers["Set-Cookie"])
 
@@ -696,10 +751,12 @@ class SignOut(AuthBase):
 class OtherWebsites(AuthBase):
     """CSRF: another website must not be able to change an account."""
     ROUTES = [("POST", "/api/signup"), ("POST", "/api/login"), ("POST", "/api/logout"), ("POST", "/api/me/delete"),
-              ("PUT", "/api/my/trips/t1"), ("DELETE", "/api/my/trips/t1"), ("POST", "/auth/confirm")]
+              ("PUT", "/api/my/trips/t1"), ("DELETE", "/api/my/trips/t1"), ("POST", "/auth/confirm"),
+              ("PUT", "/api/me"), ("POST", "/api/password/forgot"), ("POST", "/auth/reset"),
+              ("PUT", "/api/my/favorites/kyoto"), ("DELETE", "/api/my/favorites/kyoto")]
 
     def test_every_account_route_is_covered(self):
-        unsafe = {(m, r.rule.replace("<trip_id>", "t1")) for r in self.server.app.url_map.iter_rules()
+        unsafe = {(m, r.rule.replace("<trip_id>", "t1").replace("<place_id>", "kyoto")) for r in self.server.app.url_map.iter_rules()
                   for m in r.methods & {"POST", "PUT", "PATCH", "DELETE"}}
         not_accounts = {("POST", p) for p in ("/api/places", "/api/recommend", "/api/nearby", "/api/autoplan", "/api/ask", "/api/reviews")}
         self.assertEqual(unsafe - not_accounts, set(self.ROUTES), "a new route needs the CSRF check")

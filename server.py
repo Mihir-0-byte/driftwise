@@ -19,7 +19,9 @@
 #   GET  /api/my/trips;  PUT/DELETE /api/my/trips/<id> -> the signed-in person's trips
 #   POST /api/me/delete {password} -> delete the account and all its trips
 #   GET  /auth/google, /auth/callback -> sign in with Google (auth.py)
-#   GET  /auth/confirm -> the page a confirmation email opens; its button POSTs back here
+#   GET  /auth/confirm, /auth/reset -> the pages our emails open; their buttons POST back here
+#   PUT  /api/me {name, currency} -> edit the profile;  POST /api/password/forgot {email}
+#   GET  /api/my/favorites;  PUT/DELETE /api/my/favorites/<id> -> the hearts in Explore
 #
 # Visitor counting: set GOATCOUNTER_CODE (your GoatCounter site code) and the
 # pages load GoatCounter's counter. Without it, nothing is counted or loaded.
@@ -65,7 +67,7 @@ def load_env_file():
 
 load_env_file()   # before ai.py reads its settings
 
-from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory, session  # noqa: E402
+from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory, session  # noqa: E402
 
 import html  # noqa: E402
 import re  # noqa: E402
@@ -417,14 +419,49 @@ def start_session(person):
     session["person"] = person["id"]
 
 
+def about(person):
+    """What the page may know about the signed-in person."""
+    if not person or not use_supabase():
+        return people.public(person) if person else None
+    if "currency" not in person:
+        person = trips.with_profile(person, auth.current_token())
+    return {**people.public(person), "currency": person["currency"], **auth.sign_in_methods()}
+
+
 @app.get("/api/me")
 def me():
-    person = signed_in_person()
-    if person and use_supabase():
-        person = trips.with_profile(person, auth.current_token())
-    response = jsonify(person=people.public(person) if person else None)
+    # "features": what this copy of the site can do, so the page only offers what works
+    new = accounts_work() and use_supabase()
+    response = jsonify(person=about(signed_in_person()),
+                       features={"google": new, "reset": new, "profile": new, "favorites": new})
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.put("/api/me")
+def edit_me():
+    """Change your name or home currency."""
+    body = account_body()
+    person = require_person()
+    needs_new_accounts()
+    people.check_limit("profile", visitor_id(), 30, 900)
+    return jsonify(person=about(trips.edit_profile(person, body, auth.current_token())))
+
+
+def needs_new_accounts():
+    if not use_supabase():
+        raise people.AccountError("That isn't available on this site yet.", 404, "not_available")
+
+
+@app.post("/api/password/forgot")
+def forgot_password():
+    """Email a link for choosing a new password. The answer never says whether the account exists."""
+    body = account_body()
+    accounts_ready()
+    needs_new_accounts()
+    people.check_limit("forgot", visitor_id(), 5, 3600)
+    auth.forgot_password(body.get("email"))
+    return jsonify(ok=True, message="If there's an account with that email, we've sent it a link for choosing a new password.")
 
 
 @app.post("/api/signup")
@@ -437,7 +474,7 @@ def sign_up():
         if not person:
             return jsonify(person=None, confirm_email=True,
                            message="Almost there! Open the link we've emailed you, then sign in."), 202
-        return jsonify(person=person)
+        return jsonify(person=about(person))
     person = people.sign_up(body)
     start_session(person)
     return jsonify(person=person)
@@ -449,7 +486,7 @@ def log_in():
     accounts_ready()
     people.check_limit("login", visitor_id(), 10, 900)
     if use_supabase():
-        return jsonify(person=trips.with_profile(auth.sign_in(body), auth.current_token()))
+        return jsonify(person=about(auth.sign_in(body)))
     person = people.sign_in(body)
     start_session(person)
     return jsonify(person=person)
@@ -504,6 +541,10 @@ def confirm_page(title, text, action, status=200):
 SIGN_IN_LINK = '<a class="go" href="/login?mode=signin">Go to sign in</a>'
 
 
+def sign_in_link(notice):
+    return SIGN_IN_LINK.replace("mode=signin", f"mode=signin&amp;notice={notice}")
+
+
 def confirm_failed():
     return confirm_page("This link doesn't work any more", "It may have been used already, or be too old. If you've already "
                         "confirmed your email, just sign in. Otherwise, create your account again to get a new link.", SIGN_IN_LINK, 400)
@@ -539,7 +580,60 @@ def confirm_email():
         return confirm_page("Please try again", html.escape(str(e)), SIGN_IN_LINK, e.status)
     if not worked:
         return confirm_failed()
-    return confirm_page("Your email is confirmed", "Thank you. Now sign in with your email and password.", SIGN_IN_LINK)
+    return confirm_page("Your email is confirmed", "Thank you. Now sign in with your email and password.", sign_in_link("confirmed"))
+
+
+def reset_page(token_hash, problem="", status=200):
+    return confirm_page("Choose a new password", "Use at least 8 characters. You'll be signed out on every device, and can then sign in "
+                        "with the new password.",
+                        '<form method="post" action="/auth/reset">'
+                        + (f'<p class="problem" role="alert">{html.escape(problem)}</p>' if problem else "")
+                        + f'<input type="hidden" name="token_hash" value="{html.escape(token_hash)}">'
+                        '<label>New password<input type="password" name="password" minlength="8" maxlength="72" autocomplete="new-password" required autofocus></label>'
+                        '<label>The same password again<input type="password" name="again" minlength="8" maxlength="72" autocomplete="new-password" required></label>'
+                        '<button type="submit">Save my new password</button></form>', status)
+
+
+def reset_failed():
+    return confirm_page("This link doesn't work any more", "It may have been used already, or be too old. You can ask for a new one on the "
+                        "sign-in page.", '<a class="go" href="/login?mode=forgot">Get a new link</a>', 400)
+
+
+@app.get("/auth/reset")
+def reset_password_page():
+    """The address in a "forgot password" email. Opening it changes nothing."""
+    if not (accounts_work() and use_supabase()):
+        return redirect("/login?problem=unavailable", 303)
+    token_hash = request.args.get("token_hash", "")
+    if not auth.link_ok(token_hash, request.args.get("type", ""), ("recovery",)):
+        return reset_failed()
+    return reset_page(token_hash)
+
+
+@app.post("/auth/reset")
+def reset_password():
+    if not from_our_pages():
+        raise people.AccountError("That request came from another website.", 403)
+    if not (accounts_work() and use_supabase()):
+        return redirect("/login?problem=unavailable", 303)
+    token_hash, password = request.form.get("token_hash", ""), request.form.get("password", "")
+    if token_hash and not auth.link_ok(token_hash, "recovery", ("recovery",)):
+        return reset_failed()
+    if password != request.form.get("again", ""):
+        return reset_page(token_hash, "The two passwords aren't the same. Please type them again.", 400)
+    try:
+        people.check_limit("reset", visitor_id(), 10, 900)
+        problem = auth.new_password(token_hash, password)
+    except people.AccountError as e:
+        # (if the link was already used up, its session waits in a cookie: no link needed for another try)
+        return reset_page("" if "reset" in g.get("auth_cookies", {}) else token_hash, str(e), e.status)
+    if problem == "link":
+        return reset_failed()
+    if problem:
+        return reset_page("", "That's your current password. Please choose a different one." if problem == "same"
+                          else "That password is too easy to guess. Please choose a stronger one.", 400)
+    session.clear()
+    return confirm_page("Your password is changed", "You're signed out everywhere. Sign in with your new password.", sign_in_link("password"))
 
 
 @app.post("/api/me/delete")
@@ -596,6 +690,33 @@ def delete_my_trip(trip_id):
         trips.delete_trip(person["id"], trip_id, base, auth.current_token())
         return jsonify(ok=True)
     people.delete_trip(person["id"], trip_id)
+    return jsonify(ok=True)
+
+
+@app.get("/api/my/favorites")
+def my_favorites():
+    person = require_person()
+    needs_new_accounts()
+    response = jsonify(favorites=trips.list_favorites(person["id"], auth.current_token()))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.put("/api/my/favorites/<place_id>")
+def add_my_favorite(place_id):
+    account_body()
+    person = require_person()
+    needs_new_accounts()
+    trips.add_favorite(person["id"], place_id, auth.current_token())
+    return jsonify(ok=True)
+
+
+@app.delete("/api/my/favorites/<place_id>")
+def remove_my_favorite(place_id):
+    account_body()
+    person = require_person()
+    needs_new_accounts()
+    trips.remove_favorite(person["id"], place_id, auth.current_token())
     return jsonify(ok=True)
 
 

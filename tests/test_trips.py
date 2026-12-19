@@ -51,7 +51,8 @@ class TripsBase(ta.AuthBase):
 class Profiles(TripsBase):
     def test_name_comes_from_the_profile(self):
         self.fake.profiles[self.asha["id"]]["display_name"] = "Asha K"
-        self.assertEqual(self.me(), {"id": self.asha["id"], "name": "Asha K", "email": "asha@example.test"})
+        self.assertEqual(self.me(), {"id": self.asha["id"], "name": "Asha K", "email": "asha@example.test",
+                                     "currency": "USD", "password": True, "google": False})
         self.assertEqual(self.login().get_json()["person"]["name"], "Asha K")
 
     def test_sign_in_survives_a_missing_or_unreadable_profile(self):

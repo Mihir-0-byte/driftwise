@@ -2,7 +2,7 @@ import type { Activity, ActivityCategory, BudgetBreakdown, Destination, Expense,
 import { createStore, useStore } from "../lib/store";
 import { addDays, addMinutes, dayCount, todayISO, uid } from "../lib/format";
 import { readJSON, writeJSON } from "./storage";
-import { convert, roundFor } from "./money";
+import { convert, homeCurrency, roundFor } from "./money";
 
 // ---------------------------------------------------------------------------
 // Storage: every trip lives in localStorage under "trips"
@@ -51,6 +51,11 @@ export function completeTrip(id: string, change: (t: Trip) => Trip) {
   trips.set((list) => list.map((t) => (t.id === id ? { ...change(t), updatedAt: t.updatedAt, sync: t.sync } : t)));
 }
 
+/** "Keep both": a second copy becomes an ordinary trip, without the explanation on it. */
+export function keepCopy(id: string) {
+  updateTrip(id, (t) => ({ ...t, copyOf: undefined, copyWhy: undefined }));
+}
+
 export function deleteTrip(id: string) {
   trips.set((list) => list.filter((t) => t.id !== id));
   if (activeId.get() === id) activeId.set(trips.get()[0]?.id ?? null);
@@ -68,6 +73,7 @@ export function duplicateTrip(id: string) {
     createdAt: new Date().toISOString(),
     saveId: undefined,
     copyOf: undefined,
+    copyWhy: undefined,
     sync: undefined,
   };
   saveTrip(copy);
@@ -175,6 +181,8 @@ export function suggestedDays(dest: Destination, start: string, end: string, tra
 export function blankTripInput(dest?: Destination): TripInput {
   const start = todayISO(30);
   const nights = dest ? parseInt(dest.duration, 10) || 4 : 4;
+  const currency = homeCurrency();
+  const budget = dest ? Math.round((dest.dailyBudget * 2 * nights) / 50) * 50 : 1500;
   return {
     name: dest ? `${dest.name} escape` : "",
     destination: dest?.name ?? "",
@@ -184,8 +192,8 @@ export function blankTripInput(dest?: Destination): TripInput {
     startDate: start,
     endDate: addDays(start, nights - 1),
     travellers: 2,
-    budget: dest ? Math.round((dest.dailyBudget * 2 * nights) / 50) * 50 : 1500,
-    currency: "USD",
+    budget: fromUSD(budget, currency),
+    currency,
     preferences: [],
   };
 }

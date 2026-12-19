@@ -7,6 +7,7 @@ import Logo from "./Logo";
 import Magnetic from "./Magnetic";
 import { warmExplore } from "../explore/globe/textures";
 import { signOut, usePerson, useSyncState } from "../services/account";
+import type { SyncState } from "../services/sync";
 
 const LINKS = [
   { to: "/", label: "Home" },
@@ -20,6 +21,7 @@ const LINKS = [
  */
 export default function Nav() {
   const { pathname } = useLocation();
+  const person = usePerson();
   const [onSky, setOnSky] = useState(false);
   const [hidden, setHidden] = useState(false);
   const [open, setOpen] = useState(false);
@@ -87,7 +89,7 @@ export default function Nav() {
               </div>
             ))}
             <MobileAccount />
-            <p className="mt-8 text-sm text-sky-soft">Real places anywhere on Earth. Sign in to keep your trips on every device.</p>
+            <p className="mt-8 text-sm text-sky-soft">Real places anywhere on Earth.{person ? "" : " Sign in to keep your trips on every device."}</p>
           </motion.div>
         )}
       </AnimatePresence>
@@ -95,11 +97,32 @@ export default function Nav() {
   );
 }
 
+const STATUS: Record<SyncState, [typeof Check, string] | null> = {
+  idle: null,
+  saving: [Loader2, "Saving your trips…"],
+  saved: [Check, "Trips saved to your account"],
+  offline: [CloudOff, "Not saved yet: we'll keep trying"],
+  problem: [CloudOff, "One of your trips couldn't be saved"],
+};
+
+/** Are the trips safely in the account? Nothing is shown when signed out. */
+export function SyncStatus({ className = "" }: { className?: string }) {
+  const sync = useSyncState();
+  const status = STATUS[sync];
+  if (!status) return null;
+  const [Icon, text] = status;
+  return (
+    <p className={`flex items-center gap-1.5 ${className}`} role="status">
+      <Icon size={13} className={`shrink-0 ${sync === "saving" ? "animate-spin" : ""}`} aria-hidden="true" /> {text}
+    </p>
+  );
+}
+
 /** Signed out: a "Sign in" link. Signed in: your initial, with a small menu. */
 function Account({ onSky }: { onSky: boolean }) {
   const person = usePerson();
-  const sync = useSyncState();
   const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const box = useRef<HTMLDivElement>(null);
   const { pathname } = useLocation();
@@ -122,8 +145,6 @@ function Account({ onSky }: { onSky: boolean }) {
       </TLink>
     );
   }
-  const status = { idle: null, saving: [Loader2, "Saving your trips…"], saved: [Check, "Trips saved to your account"], offline: [CloudOff, "Not saved yet: we'll keep trying"], problem: [CloudOff, "One of your trips couldn't be saved"] }[sync] as [typeof Check, string] | null;
-  const StatusIcon = status?.[0];
   return (
     <div ref={box} className="relative hidden sm:block">
       <button
@@ -148,17 +169,13 @@ function Account({ onSky }: { onSky: boolean }) {
             <div className="px-3 pb-3 pt-2">
               <p className="truncate font-semibold">{person.name}</p>
               <p className="truncate text-sm text-mute">{person.email}</p>
-              {status && StatusIcon && (
-                <p className="mt-2 flex items-center gap-1.5 text-xs text-ink-2">
-                  <StatusIcon size={13} className={sync === "saving" ? "animate-spin" : ""} aria-hidden="true" /> {status[1]}
-                </p>
-              )}
+              <SyncStatus className="mt-2 text-xs text-ink-2" />
             </div>
             <div className="border-t border-line pt-2">
               <TLink to="/plan" role="menuitem" className="flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-semibold hover:bg-cloud"><MapIcon size={16} aria-hidden="true" /> My trips</TLink>
               <TLink to="/login" role="menuitem" className="flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-semibold hover:bg-cloud"><UserRound size={16} aria-hidden="true" /> Account</TLink>
-              <button role="menuitem" className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm font-semibold hover:bg-cloud" onClick={() => signOut().then(() => setOpen(false), (e) => setError((e as Error).message))}>
-                <LogOut size={16} aria-hidden="true" /> Sign out
+              <button role="menuitem" className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm font-semibold hover:bg-cloud" disabled={busy} onClick={() => { setBusy(true); setError(""); signOut().then(() => setOpen(false), (e) => setError((e as Error).message)).finally(() => setBusy(false)); }}>
+                {busy ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <LogOut size={16} aria-hidden="true" />} {busy ? "Signing out…" : "Sign out"}
               </button>
               {error && <p className="px-3 pb-2 text-xs text-sun-deep" role="alert">{error}</p>}
             </div>
@@ -174,16 +191,19 @@ function MobileAccount() {
   const [error, setError] = useState("");
   if (person === undefined) return null;
   return (
-    <div className="mt-8 flex items-center justify-between gap-4 text-sm">
+    <div className="mt-8 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 text-sm">
       {person ? (
         <>
-          <span className="truncate">Signed in as {person.name}</span>
+          <TLink to="/login" className="min-w-0 flex-1">
+            <span className="block truncate underline underline-offset-4">{person.name}: your account</span>
+            <SyncStatus className="mt-1 text-xs text-cloud/80" />
+          </TLink>
           <button className="btn btn-sm border border-cloud/40" onClick={() => signOut().catch((e) => setError((e as Error).message))}><LogOut size={15} aria-hidden="true" /><span>Sign out</span></button>
         </>
       ) : (
         <TLink to="/login?mode=signin" className="btn btn-sm border border-cloud/40"><span>Sign in or create an account</span></TLink>
       )}
-      {error && <p className="text-xs" role="alert">{error}</p>}
+      {error && <p className="w-full text-xs" role="alert">{error}</p>}
     </div>
   );
 }

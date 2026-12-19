@@ -9,9 +9,8 @@ Driftwise has two account systems in its code. Only one is used at a time, and
 | `supabase` | It's set, and the other Supabase settings are right and allowed here | Sign-in through Supabase Auth, in `auth.py` |
 | `off` | It's set, but something is missing, mixed up or not allowed | Accounts say "not available". They are never quietly kept in a file instead |
 
-**Don't set `SUPABASE_PUBLISHABLE_KEY` online yet.** The page has no Google button
-or "check your email" message until Phase 3C-4, and nothing has met the real
-service yet.
+**Don't set `SUPABASE_PUBLISHABLE_KEY` online yet.** Everything is built, but nothing
+has met the real service. That is Phase 3C-5, on `driftwise-preview` only.
 
 ## What is done, and what isn't
 
@@ -20,7 +19,7 @@ service yet.
 | Email sign-in and its errors | Yes | Yes | Yes |
 | Email sign-up ("check your email") | Yes | Yes | Yes, and it needs a domain and Resend |
 | Email confirmation page (`/auth/confirm`) | Yes | Yes | Yes, and it needs the email template below |
-| "Forgot password" | **No**: needs email | No | Yes |
+| "Forgot password" (`/auth/reset`) | Yes | Yes | Yes, and it needs email and the template below |
 | Google sign-in with PKCE and state | Yes | Yes | **Yes, with a real Google account** |
 | HttpOnly cookies | Yes | Yes | Yes, on a Vercel preview |
 | Renewing tokens, also for many requests at once | Yes | Yes | Yes, with two copies of the site |
@@ -30,7 +29,9 @@ service yet.
 | Names from `profiles` | Yes | Yes | Yes, including a real sign-up creating the profile |
 | Trips with version checks, keeping both copies | Yes | Yes | **Yes: truly parallel saves in real Postgres** |
 | Retrying saves, lost answers, deleted trips | Yes | Yes (`frontend/tests`, 800 random runs) | Yes, with two real devices |
-| Google button, messages, hearts | **No**: Phase 3C-4 | No | Yes |
+| Editing the name and home currency | Yes | Yes | Yes |
+| Hearts (favourites) on every device | Yes | Yes (500 random runs) | Yes, with two real devices |
+| The pages: buttons, messages, phones | Yes | Yes, in a real browser | A look on a real phone |
 
 The fake Supabase in `tests/test_auth.py` follows Supabase Auth's public source
 code, but it is still a stand-in. **Passing tests don't prove that Google sign-in
@@ -65,6 +66,21 @@ works.**
   use the link up. Pressing the button confirms the address but doesn't sign anyone
   in (the session Supabase offers is ended at once), so a link sent by an attacker
   can't sign someone in to the attacker's account. A link works once.
+
+- **Forgot password.** The answer is the same, and takes about the same time, whether
+  or not the account exists. The emailed link opens our own page; opening it changes
+  nothing, and it works once. If the new password is refused, the person can try
+  another without a new link: a 10-minute HttpOnly cookie remembers that the link was
+  good. A new password signs the person out on every device. A Google-only account can
+  get a password this way too. (An email that takes Supabase longer than 1.5 seconds
+  to send could still be noticed with a stopwatch.)
+
+## How hearts stay in step
+
+Each tap is noted in the browser as "add" or "remove" until the account has it, so it
+works offline and an old list never overwrites the account. Sending one twice is
+harmless. Hearts given before signing in join the account. Signing out removes them from
+that browser. The limit is 500.
 
 ## How trips stay safe
 
@@ -109,6 +125,10 @@ These are done by hand in the dashboards. Never put a key in this file or in cha
 3. Email confirmation stays **on**.
 4. When email is set up, the "Confirm signup" template must link to our page:
    `{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=email`
+   and the "Reset password" template to:
+   `{{ .SiteURL }}/auth/reset?token_hash={{ .TokenHash }}&type=recovery`
+   Until then, Supabase's own email service only writes to the project's team members,
+   a few times an hour: enough to test with your own address, not for the public.
 
 ## Supabase's limits and our shared address (decide before launch)
 
@@ -137,8 +157,9 @@ tries, please wait": nobody is signed out.
 | D. "IP address forwarding" | Supabase counts each visitor separately: the proper fix | Needs the **secret** key on sign-in requests, which the approved design doesn't allow. A wrongly trusted address would let someone dodge the limits. Needs its own security review |
 | E. Let the browser talk to Supabase directly | Each visitor has their own address | Page scripts would hold the tokens. Not acceptable |
 
-Recommended: **A** while testing, **B** before a public launch, and a security review
-of **D** only if the site grows past that. Nothing has been changed.
+**Decided (20 December 2026): A for now.** Nothing has been changed. **Before a public
+launch: do B** (see step 5 below), and review **D** only if the site grows past that. The
+secret key isn't used for signing in.
 
 ## Moving the live site safely
 
@@ -146,7 +167,7 @@ The original accounts (`people.py`) keep working until this is finished. Without
 Supabase settings, Render keeps them in a file that is wiped at every restart, so
 **they must not be the final account system.**
 
-1. Finish 3C-4, then test everything on `driftwise-preview` with two real
+1. Test everything (Phase 3C-5) on `driftwise-preview` with two real
    accounts.
 2. Find out whether the live site has accounts worth keeping (Render → Environment:
    is `SUPABASE_URL` set? If not, accounts are in the temporary file).
@@ -157,12 +178,13 @@ Supabase settings, Render keeps them in a file that is wiped at every restart, s
 4. Create the production project, run migrations 0000 to 0006 and the RLS test
    there, and set its Auth settings. It must not be the preview project (the code
    refuses that).
-5. Add the production settings, with a new `SECRET_KEY`, while the site isn't
-   public yet. Test sign-in, trips, sign-out and deletion.
+5. Raise Supabase's sign-in limits (option B above). Add the production settings, with
+   a new `SECRET_KEY`, while the site isn't public yet. Test sign-in, trips, sign-out and deletion.
 6. Change the code so production **requires** Supabase accounts: with the
    publishable key missing, accounts are off instead of `legacy`. This is the step
    that retires the temporary file, so it comes only after step 5 works.
-7. Update the privacy page (passwords and sign-in are handled by Supabase, and
-   optionally Google).
+7. Update the privacy page: passwords and sign-in are handled by Supabase, and
+   optionally Google; favourites are kept in the account; two more short-lived cookies
+   are used while signing in with Google or choosing a new password.
 8. Switch over. To go back, remove `SUPABASE_PUBLISHABLE_KEY` before step 6, or
    redeploy the previous version after it. Trips saved in the new tables stay there.
