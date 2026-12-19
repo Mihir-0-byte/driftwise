@@ -14,7 +14,8 @@
 #     small SQLite database file next to this file. Render wipes it whenever
 #     the site restarts, so use Supabase online.
 #   - On Vercel the disk is read-only, so accounts need Supabase there; on
-#     Vercel preview deployments accounts are always off (see hosting.py).
+#     Vercel preview deployments accounts are off unless the preview database
+#     is switched on there (see hosting.py).
 #
 # Rate limits (sign-in, sign-up, deleting) are counted by limits.py, shared
 # through Supabase when it's set up.
@@ -64,7 +65,7 @@ def storage_name():
 
 def available():
     """Can accounts be stored here? Not on a read-only disk without Supabase."""
-    return bool(_supabase()[0]) or not hosting.read_only_disk()
+    return bool(_supabase()[0]) or hosting.local_files_ok()
 
 
 def unavailable_message():

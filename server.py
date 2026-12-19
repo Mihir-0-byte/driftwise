@@ -174,6 +174,8 @@ def secret_key():
 
 
 app.secret_key = secret_key()
+if hosting.database_problem():
+    print(f"server.py: Supabase settings ignored: {hosting.database_problem()}.", file=sys.stderr)
 app.config.update(
     SESSION_COOKIE_NAME="driftwise_session",
     SESSION_COOKIE_HTTPONLY=True,            # page scripts can't read it

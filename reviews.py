@@ -12,7 +12,8 @@
 #     next to this file. To approve one there, change "approved": false to true.
 #     Render wipes this file whenever the site restarts, so use Supabase online.
 #   - On Vercel the disk is read-only: reviews need Supabase there, and are
-#     off on preview deployments (see hosting.py).
+#     off on preview deployments unless the preview database is switched on
+#     there (see hosting.py).
 
 import json
 import threading
@@ -44,7 +45,7 @@ def _supabase():
 
 def available():
     """Can reviews be stored here? Not on a read-only disk without Supabase."""
-    return bool(_supabase()[0]) or not hosting.read_only_disk()
+    return bool(_supabase()[0]) or hosting.local_files_ok()
 
 
 def storage_name():
@@ -122,7 +123,10 @@ def add(review):
         raise ReviewError("Reviews can't be sent on this deployment.", 503)
     url, key = _supabase()
     if url:
-        _request("POST", f"{url}/rest/v1/{TABLE}", key, review, {"Prefer": "return=minimal"})
+        # The server's key isn't allowed to write "approved": the database itself
+        # sets it to false, so no review can ever arrive already approved.
+        row = {k: v for k, v in review.items() if k != "approved"}
+        _request("POST", f"{url}/rest/v1/{TABLE}", key, row, {"Prefer": "return=minimal"})
     else:
         with _file_lock:
             saved = _read_local()

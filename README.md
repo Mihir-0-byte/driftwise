@@ -274,9 +274,10 @@ On Vercel the disk is read-only, so:
 - **Accounts and reviews need Supabase** (the `people`, `trips`, `reviews`
   and `rate_events` tables above). Without it they show "not set up".
 - **`SECRET_KEY` is required** for accounts; without it they're switched off.
-- **Preview deployments never use the database**, even if its settings are
-  added there: accounts and reviews are off on previews. Set the Supabase
-  variables for the **Production** environment only.
+- **Preview deployments don't use the database** unless two things are both
+  true: `PREVIEW_DATABASE` is set to `on` for Preview, and `SUPABASE_URL` is the
+  separate test project, `driftwise-preview`. Any other database is refused on
+  previews, and the live site refuses the test project (see `hosting.py`).
 - The place cache is kept in the temporary folder, so it's lost now and then
   (places are just looked up again).
 
@@ -285,7 +286,8 @@ Environment variables (Vercel → Project → Settings → Environment Variables
 | Variable | Production | Preview |
 |---|---|---|
 | `SECRET_KEY` | a long random text | a *different* long random text |
-| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | yes | **no** |
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | yes (the live project) | only the `driftwise-preview` project's |
+| `PREVIEW_DATABASE` | **no** | `on` to use the test database |
 | `NVIDIA_API_KEY` | optional | optional (uses your credits) |
 | `GOATCOUNTER_CODE` | optional | no |
 

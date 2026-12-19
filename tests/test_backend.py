@@ -35,7 +35,7 @@ os.chdir(ROOT)
 
 ENV_KEYS = ["VERCEL", "VERCEL_ENV", "RENDER", "SUPABASE_URL", "SUPABASE_SECRET_KEY", "SECRET_KEY",
             "NVIDIA_API_KEY", "AI_PER_DAY_TOTAL", "AI_PER_VISITOR_PER_HOUR", "GOATCOUNTER_CODE",
-            "VERCEL_PROJECT_PRODUCTION_URL", "RENDER_EXTERNAL_URL"]
+            "VERCEL_PROJECT_PRODUCTION_URL", "RENDER_EXTERNAL_URL", "PREVIEW_DATABASE"]
 TEST_SECRET = "test-secret-key-for-unit-tests-only-0123456789"
 ORIGIN = {"Origin": "http://localhost"}
 
@@ -46,6 +46,10 @@ ORIGIN = {"Origin": "http://localhost"}
 # ---------------------------------------------------------------------------
 
 class FakeSupabase:
+    # What the server's key may write and read, as in supabase/migrations/0006
+    MAY_INSERT = {"reviews": {"name", "rating", "text", "place"}, "rate_events": {"kind", "who"}}
+    MAY_SELECT = {"reviews": {"name", "rating", "text", "place", "approved", "created_at"}, "rate_events": {"kind", "who", "at"}}
+
     def __init__(self):
         self.tables = {"people": [], "trips": [], "reviews": [], "rate_events": []}
         self.requests = []
@@ -92,6 +96,21 @@ class FakeSupabase:
                                 return False
                         return True
 
+                    denied = {"code": "42501", "message": f"permission denied for table {table}"}
+                    readable = fake.MAY_SELECT.get(table)
+                    if readable:
+                        used = {k for k, _ in filters}
+                        if self.command == "GET":
+                            used |= set((dict(params).get("select") or "*").split(","))
+                            if dict(params).get("order"):
+                                used.add(dict(params)["order"].split(".")[0])
+                        if not used <= readable:
+                            return self._send(403, denied)
+                    if self.command == "POST" and table in fake.MAY_INSERT and not set(body) <= fake.MAY_INSERT[table]:
+                        return self._send(403, denied)
+                    if self.command == "DELETE" and table == "reviews":
+                        return self._send(403, denied)
+
                     if self.command == "GET":
                         found = [r for r in rows if match(r)]
                         order = dict(params).get("order")
@@ -114,6 +133,8 @@ class FakeSupabase:
                             row.setdefault("created_at", now)
                         if table == "rate_events":
                             row.setdefault("at", now)
+                        if table == "reviews":
+                            row.update(approved=False, created_at=now)
                         if table == "trips" and dict(params).get("on_conflict"):
                             rows[:] = [r for r in rows if not (r["person_id"] == row["person_id"] and r["id"] == row["id"])]
                         rows.append(row)
@@ -665,7 +686,142 @@ class RateLimits(Base):
 
 
 # ---------------------------------------------------------------------------
-# 7. Your computer works exactly as before
+# 7. Reviews: sending, approving and listing
+# ---------------------------------------------------------------------------
+
+class Reviews(Base):
+    REVIEW = {"rating": 4, "text": "A lovely planner to use.", "name": "Asha", "place": "Porto"}
+
+    def test_supabase_is_never_sent_approved(self):
+        client = self.backend(VERCEL_PROD, fake_supabase=True)
+        with read_only_disk():
+            r = client.post("/api/reviews", json={**self.REVIEW, "approved": True, "created_at": "2001-01-01", "id": 1})
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+            self.assertEqual(client.get("/api/reviews").get_json()["count"], 0, "shown before approval")
+            row, = self.fake.tables["reviews"]
+            self.assertEqual({k: row[k] for k in self.REVIEW}, self.REVIEW)
+            self.assertIs(row["approved"], False)
+            row["approved"] = True                       # (you, in the Supabase dashboard)
+            self.server.reviews._cache["time"] = 0       # (a minute later)
+            shown = client.get("/api/reviews").get_json()
+        self.assertEqual((shown["count"], shown["average"]), (1, 4))
+        self.assertEqual(set(shown["reviews"][0]), {"name", "rating", "text", "place", "date"})
+
+    def test_local_file_still_works_as_before(self):
+        client = self.backend(LOCAL)
+        self.assertEqual(client.post("/api/reviews", json={**self.REVIEW, "approved": True}).status_code, 200)
+        file = pathlib.Path(self.tmp) / "reviews.json"
+        saved = json.loads(file.read_text(encoding="utf-8"))
+        self.assertIs(saved[0]["approved"], False)       # the field you edit to approve one
+        self.assertEqual(set(saved[0]), {"name", "rating", "text", "place", "approved", "created_at"})
+        self.assertEqual(client.get("/api/reviews").get_json()["count"], 0)
+        saved[0]["approved"] = True
+        file.write_text(json.dumps(saved), encoding="utf-8")
+        self.server.reviews._cache["time"] = 0
+        self.assertEqual(client.get("/api/reviews").get_json()["reviews"][0]["name"], "Asha")
+
+    def test_bad_reviews_are_refused(self):
+        client = self.backend(VERCEL_PROD, fake_supabase=True)
+        with read_only_disk():
+            for change in ({"rating": 0}, {"rating": 6}, {"rating": "x"}, {"text": "short"}, {"text": "x" * 601},
+                           {"text": "see http://a.example and http://b.example"}, {"website": "bot"}):
+                with self.subTest(change=change):
+                    self.assertEqual(client.post("/api/reviews", json={**self.REVIEW, **change}).status_code, 400)
+        self.assertEqual(self.fake.tables["reviews"], [])
+
+
+# ---------------------------------------------------------------------------
+# 8. Which database each place may use (hosting.py)
+# ---------------------------------------------------------------------------
+
+class DatabaseSafety(Base):
+    TEST_DB = "https://test-project.supabase.co"
+    LIVE_DB = "https://live-project.supabase.co"
+
+    def _allowed(self, env, url, flag=None):
+        import hashlib
+        hosting = importlib.reload(importlib.import_module("hosting"))
+        hosting.PREVIEW_DATABASE_HOST_SHA256 = hashlib.sha256(b"test-project.supabase.co").hexdigest()
+        for k in ENV_KEYS:
+            os.environ.pop(k, None)
+        os.environ.update(env, SUPABASE_URL=url, SUPABASE_SECRET_KEY="fake-secret")
+        if flag is not None:
+            os.environ["PREVIEW_DATABASE"] = flag
+        problem = hosting.database_problem() or ""
+        self.assertNotIn("supabase.co", problem)
+        self.assertNotIn("fake-secret", problem)
+        pair = hosting.supabase()
+        self.assertEqual(pair == (None, None), bool(problem))
+        return not problem
+
+    def test_preview_needs_the_switch_and_the_test_project(self):
+        self.assertTrue(self._allowed(VERCEL_PREVIEW, self.TEST_DB, "on"))
+        self.assertTrue(self._allowed(VERCEL_PREVIEW, self.TEST_DB + "/", " ON "))
+        for flag in (None, "", "off", "true", "1", "yes"):
+            self.assertFalse(self._allowed(VERCEL_PREVIEW, self.TEST_DB, flag), flag)
+        for url in (self.LIVE_DB, "http://test-project.supabase.co", self.TEST_DB + ".evil.example",
+                    "https://evil.example/test-project.supabase.co", "https://test-project.supabase.co@evil.example",
+                    "https://evil.example#test-project.supabase.co", "https://x@test-project.supabase.co",
+                    self.TEST_DB + ":8443", self.TEST_DB + "/rest/v1", self.TEST_DB + "?x=1",
+                    "test-project.supabase.co", "https://[bad", "https://"):
+            self.assertFalse(self._allowed(VERCEL_PREVIEW, url, "on"), url)
+
+    def test_unknown_vercel_environments_follow_the_preview_rules(self):
+        for name in ("", "development", "staging"):
+            env = {**VERCEL_PREVIEW, "VERCEL_ENV": name}
+            self.assertFalse(self._allowed(env, self.LIVE_DB, "on"), name)
+            self.assertFalse(self._allowed(env, self.TEST_DB), name)
+
+    def test_production_refuses_the_test_project(self):
+        for env in (VERCEL_PROD, RENDER):
+            self.assertTrue(self._allowed(env, self.LIVE_DB))
+            for url in (self.TEST_DB, "https://TEST-project.supabase.co", self.TEST_DB + ":443", self.TEST_DB + "/rest/v1",
+                        "http://test-project.supabase.co", "https://test-project.supabase.co."):
+                for flag in (None, "on"):
+                    self.assertFalse(self._allowed(env, url, flag), url)
+
+    def test_your_computer_is_unchanged(self):
+        self.assertTrue(self._allowed(LOCAL, self.LIVE_DB))
+        self.assertTrue(self._allowed(LOCAL, self.TEST_DB))
+
+    def _with_test_project(self, env, right_project):
+        """A backend whose stand-in database does (or doesn't) count as the test project."""
+        client = self.backend(env, fake_supabase=True)
+        hosting = sys.modules["hosting"]
+        hosting._is_preview_database = lambda url: right_project
+        hosting._is_plain_https = lambda url: True       # (the stand-in is http://127.0.0.1)
+        return client
+
+    def test_reviews_work_on_a_preview_with_the_test_project(self):
+        client = self._with_test_project({**VERCEL_PREVIEW, "PREVIEW_DATABASE": "on"}, True)
+        with read_only_disk() as blocked:
+            self.assertEqual(client.post("/api/reviews", json=Reviews.REVIEW).status_code, 200)
+            self.assertEqual(client.get("/api/reviews").get_json()["count"], 0)
+        self.assertEqual(blocked, [])
+        self.assertEqual(len(self.fake.tables["reviews"]), 1)
+        self.assertEqual(len(self.fake.tables["rate_events"]), 1)
+
+    def test_preview_never_contacts_another_database(self):
+        client = self._with_test_project({**VERCEL_PREVIEW, "PREVIEW_DATABASE": "on"}, False)
+        with read_only_disk() as blocked:
+            self.assertEqual(client.post("/api/reviews", json=Reviews.REVIEW).status_code, 503)
+            r = client.post("/api/signup", json=SupabaseErrors.SIGNUP, headers=ORIGIN)
+            self.assertEqual(r.status_code, 503)
+        self.assertEqual((blocked, self.fake.requests), ([], []))
+
+    def test_refused_database_on_render_does_not_fall_back_to_files(self):
+        client = self._with_test_project(RENDER, True)
+        self.assertEqual(client.post("/api/signup", json=SupabaseErrors.SIGNUP, headers=ORIGIN).status_code, 503)
+        self.assertEqual(client.post("/api/reviews", json=Reviews.REVIEW).status_code, 503)
+        self.assertEqual(client.get("/api/me").get_json(), {"person": None})
+        self.assertEqual(client.get("/api/reviews").get_json()["count"], 0)
+        self.assertEqual(self.fake.requests, [])
+        self.assertFalse((pathlib.Path(self.tmp) / "people.db").exists())
+        self.assertFalse((pathlib.Path(self.tmp) / "reviews.json").exists())
+
+
+# ---------------------------------------------------------------------------
+# 9. Your computer works exactly as before
 # ---------------------------------------------------------------------------
 
 class LocalUnchanged(Base):
