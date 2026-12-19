@@ -17,6 +17,9 @@
 #     Vercel preview deployments accounts are off unless the preview database
 #     is switched on there (see hosting.py).
 #
+# When SUPABASE_PUBLISHABLE_KEY is set, signing in is done by auth.py (Supabase
+# Auth) instead, and the people table and passwords here aren't used.
+#
 # Rate limits (sign-in, sign-up, deleting) are counted by limits.py, shared
 # through Supabase when it's set up.
 
@@ -48,11 +51,13 @@ _DUMMY_HASH = generate_password_hash("not-a-real-password")
 
 
 class AccountError(Exception):
-    """Something the person should hear about. `status` is the web error code."""
+    """Something the person should hear about. `status` is the web error code;
+    `code` is an optional short word the page can act on."""
 
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def _supabase():

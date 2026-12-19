@@ -169,6 +169,17 @@ sign-in cookie; changing it signs everyone out.
 **To see who has signed up:** Supabase → **Table Editor → people**. To delete
 an account and all its trips, delete the person's row.
 
+### Signing in with Supabase Auth and Google (not finished)
+
+A new account system, with Google sign-in, is being built in `auth.py`. It's
+**switched off** unless `SUPABASE_PUBLISHABLE_KEY` is set, so leave that empty for
+now. So far it has only been tested against a fake Supabase on one computer, never
+with the real service or a real Google account. `docs/ACCOUNTS.md` lists what is
+done, what still needs testing, and how to move the live site over safely.
+
+The accounts described above are for now only: without Supabase, Render keeps
+them in a file that is wiped at every restart.
+
 ### Rate limits shared between servers
 
 Sign-in, sign-up, reviews and the AI have limits ("at most 10 sign-in tries in
@@ -288,6 +299,7 @@ Environment variables (Vercel → Project → Settings → Environment Variables
 | `SECRET_KEY` | a long random text | a *different* long random text |
 | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | yes (the live project) | only the `driftwise-preview` project's |
 | `PREVIEW_DATABASE` | **no** | `on` to use the test database |
+| `SUPABASE_PUBLISHABLE_KEY` | **not yet** | **not yet** (see `docs/ACCOUNTS.md`) |
 | `NVIDIA_API_KEY` | optional | optional (uses your credits) |
 | `GOATCOUNTER_CODE` | optional | no |
 
@@ -354,6 +366,7 @@ say it's busy, and waiting a minute fixes it.
 | `ai.py` | The optional AI features (NVIDIA API). |
 | `reviews.py` | Stores and checks reviews (Supabase online, `reviews.json` on your computer). |
 | `people.py` | Accounts and each person's saved trips (Supabase online, `people.db` on your computer). |
+| `auth.py` | The new sign-in with Supabase Auth and Google. Switched off for now: see `docs/ACCOUNTS.md`. |
 | `hosting.py` | Where the site is running (your computer, Render or Vercel) and what that allows. |
 | `limits.py` | Rate limits, shared through Supabase when it's set up. |
 | `vercel.json` | Vercel settings (cache and security headers, the Flask function). |

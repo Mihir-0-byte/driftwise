@@ -111,6 +111,26 @@ def supabase():
     return _supabase_settings()
 
 
+def supabase_auth():
+    """(url, publishable key) for Supabase Auth, or (None, None)."""
+    url, secret = supabase()
+    key = os.environ.get("SUPABASE_PUBLISHABLE_KEY", "").strip()
+    if not url or not key.startswith("sb_publishable_") or secret.startswith("sb_publishable_"):
+        return None, None      # (the prefixes catch the two keys being mixed up)
+    return url, key
+
+
+def account_mode():
+    """Which account system this copy of the site uses:
+      "supabase"  SUPABASE_PUBLISHABLE_KEY is set and everything is right: auth.py
+      "off"       it's set, but something is missing or not allowed here. Accounts
+                  are then unavailable, never quietly kept somewhere else
+      "legacy"    it isn't set: the original accounts in people.py"""
+    if not os.environ.get("SUPABASE_PUBLISHABLE_KEY", "").strip():
+        return "legacy"
+    return "supabase" if supabase_auth()[0] else "off"
+
+
 def local_files_ok():
     """May accounts and reviews be kept in files next to the code? Not on a
     read-only disk, and not as a silent stand-in for a database that was refused."""

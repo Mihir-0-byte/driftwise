@@ -18,6 +18,7 @@
 #   POST /api/signup, /api/login, /api/logout; GET /api/me -> accounts (people.py)
 #   GET  /api/my/trips;  PUT/DELETE /api/my/trips/<id> -> the signed-in person's trips
 #   POST /api/me/delete {password} -> delete the account and all its trips
+#   GET  /auth/google, /auth/callback -> sign in with Google (auth.py)
 #
 # Visitor counting: set GOATCOUNTER_CODE (your GoatCounter site code) and the
 # pages load GoatCounter's counter. Without it, nothing is counted or loaded.
@@ -63,12 +64,13 @@ def load_env_file():
 
 load_env_file()   # before ai.py reads its settings
 
-from flask import Flask, Response, abort, jsonify, request, send_from_directory, session  # noqa: E402
+from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory, session  # noqa: E402
 
 import re  # noqa: E402
 import urllib.parse  # noqa: E402
 
 import ai  # noqa: E402
+import auth  # noqa: E402
 import hosting  # noqa: E402
 import reviews  # noqa: E402
 import people  # noqa: E402
@@ -176,6 +178,9 @@ def secret_key():
 app.secret_key = secret_key()
 if hosting.database_problem():
     print(f"server.py: Supabase settings ignored: {hosting.database_problem()}.", file=sys.stderr)
+if hosting.account_mode() == "off":
+    print("server.py: accounts are off: SUPABASE_PUBLISHABLE_KEY is set, but the other Supabase "
+          "settings are missing, mixed up or not allowed here.", file=sys.stderr)
 app.config.update(
     SESSION_COOKIE_NAME="driftwise_session",
     SESSION_COOKIE_HTTPONLY=True,            # page scripts can't read it
@@ -227,6 +232,9 @@ def security_headers(response):
     if hosting.is_production():
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
     return response
+
+
+app.after_request(auth.apply_cookies)
 
 
 @app.errorhandler(reviews.ReviewError)
@@ -340,15 +348,30 @@ def send_review():
 
 @app.errorhandler(people.AccountError)
 def account_error(err):
-    return jsonify(error=str(err)), err.status
+    body = {"error": str(err)}
+    if err.code:
+        body["code"] = err.code
+    return jsonify(body), err.status
+
+
+def from_our_pages():
+    """Did one of our own pages send this? Browsers add these headers themselves
+    and no page can change them. Origin comes with every POST, PUT and DELETE;
+    Sec-Fetch-Site covers a browser that leaves it out. With neither, the answer is no."""
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return request.headers.get("Sec-Fetch-Site") == "same-origin"
+    try:
+        # (compare host names only: online, Render's proxy turns https into http before Flask sees it)
+        return urllib.parse.urlsplit(origin).netloc == request.host
+    except ValueError:
+        return False
 
 
 def account_body():
-    """The JSON a page sent. Requiring JSON (and a same-site Origin) means another
-    website can't make a signed-in visitor's browser change their account."""
-    origin = request.headers.get("Origin")
-    # (compare host names only: online, Render's proxy turns https into http before Flask sees it)
-    if origin and urllib.parse.urlsplit(origin).netloc != request.host:
+    """The JSON a page sent. Every route that changes an account starts here, so
+    another website can't make a signed-in visitor's browser change anything (CSRF)."""
+    if not from_our_pages():
         raise people.AccountError("That request came from another website.", 403)
     if not request.is_json:
         raise people.AccountError("Send the details as JSON.", 415)
@@ -360,13 +383,24 @@ def account_body():
 
 def accounts_ready():
     """Raise a clear error if accounts can't work here (e.g. a Vercel preview)."""
-    if not SECRET_KEY_OK or not people.available():
+    if not accounts_work():
         raise people.AccountError(people.unavailable_message(), 503)
 
 
+def accounts_work():
+    mode = hosting.account_mode()
+    return SECRET_KEY_OK and (mode == "supabase" or (mode == "legacy" and people.available()))
+
+
+def use_supabase():
+    return hosting.account_mode() == "supabase"
+
+
 def signed_in_person():
-    if not SECRET_KEY_OK or not people.available():
+    if not accounts_work():
         return None
+    if use_supabase():
+        return auth.current_person()
     person = people.get_person(session.get("person"))
     if not person:
         session.pop("person", None)
@@ -392,6 +426,12 @@ def sign_up():
     body = account_body()
     accounts_ready()
     people.check_limit("signup", visitor_id(), 5, 3600)
+    if use_supabase():
+        person = auth.sign_up(body)
+        if not person:
+            return jsonify(person=None, confirm_email=True,
+                           message="Almost there! Open the link we've emailed you, then sign in."), 202
+        return jsonify(person=person)
     person = people.sign_up(body)
     start_session(person)
     return jsonify(person=person)
@@ -402,6 +442,8 @@ def log_in():
     body = account_body()
     accounts_ready()
     people.check_limit("login", visitor_id(), 10, 900)
+    if use_supabase():
+        return jsonify(person=auth.sign_in(body))
     person = people.sign_in(body)
     start_session(person)
     return jsonify(person=person)
@@ -411,7 +453,33 @@ def log_in():
 def log_out():
     account_body()
     session.clear()
+    if accounts_work() and use_supabase():
+        auth.sign_out()
     return jsonify(ok=True)
+
+
+@app.get("/auth/google")
+def google_start():
+    """Send the browser to Google. ?next=/plan says where to go afterwards."""
+    if not (accounts_work() and use_supabase()):
+        return redirect("/login?problem=unavailable", 303)
+    return redirect(auth.google_start(request.args.get("next")), 302)
+
+
+@app.get("/auth/callback")
+def google_callback():
+    """Google (through Supabase) sends the browser back here."""
+    if not (accounts_work() and use_supabase()):
+        return redirect("/login?problem=unavailable", 303)
+    try:
+        people.check_limit("google", visitor_id(), 20, 900)
+        to, problem = auth.google_finish(request.args)
+    except people.AccountError:
+        to, problem = "/login", "busy"
+    response = redirect(f"{to}?problem={problem}" if problem else to, 303)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"   # this address held a one-time code
+    return response
 
 
 @app.post("/api/me/delete")
@@ -420,7 +488,10 @@ def delete_me():
     accounts_ready()
     person = require_person()
     people.check_limit("delete", visitor_id(), 10, 900)
-    people.delete_person(person["id"], body.get("password"))
+    if use_supabase():
+        auth.delete_account(body.get("password"))
+    else:
+        people.delete_person(person["id"], body.get("password"))
     session.clear()
     return jsonify(ok=True)
 
@@ -433,9 +504,17 @@ def require_person():
     return person
 
 
+def trips_ready():
+    """people.py keeps trips in the old tables; the new ones arrive in Phase 3C-3.
+    Until then, say so rather than mix the two systems."""
+    if use_supabase():
+        raise people.AccountError("Saving trips to your account isn't ready yet.", 503, "trips_not_ready")
+
+
 @app.get("/api/my/trips")
 def my_trips():
     person = require_person()
+    trips_ready()
     response = jsonify(trips=people.list_trips(person["id"]))
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -445,6 +524,7 @@ def my_trips():
 def save_my_trip(trip_id):
     body = account_body()
     person = require_person()
+    trips_ready()
     people.save_trip(person["id"], trip_id, body)
     return jsonify(ok=True)
 
@@ -453,6 +533,7 @@ def save_my_trip(trip_id):
 def delete_my_trip(trip_id):
     account_body()
     person = require_person()
+    trips_ready()
     people.delete_trip(person["id"], trip_id)
     return jsonify(ok=True)
 

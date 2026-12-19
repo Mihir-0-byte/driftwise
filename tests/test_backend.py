@@ -35,7 +35,8 @@ os.chdir(ROOT)
 
 ENV_KEYS = ["VERCEL", "VERCEL_ENV", "RENDER", "SUPABASE_URL", "SUPABASE_SECRET_KEY", "SECRET_KEY",
             "NVIDIA_API_KEY", "AI_PER_DAY_TOTAL", "AI_PER_VISITOR_PER_HOUR", "GOATCOUNTER_CODE",
-            "VERCEL_PROJECT_PRODUCTION_URL", "RENDER_EXTERNAL_URL", "PREVIEW_DATABASE"]
+            "VERCEL_PROJECT_PRODUCTION_URL", "RENDER_EXTERNAL_URL", "PREVIEW_DATABASE",
+            "SUPABASE_PUBLISHABLE_KEY"]
 TEST_SECRET = "test-secret-key-for-unit-tests-only-0123456789"
 ORIGIN = {"Origin": "http://localhost"}
 
@@ -229,8 +230,8 @@ def load_backend(env, tmp):
     for k in ENV_KEYS:
         os.environ.pop(k, None)
     os.environ.update(env)
-    import hosting, limits, people, reviews, ai, guide, nearby  # noqa: E401
-    for mod in (hosting, limits, people, reviews, ai, guide, nearby):
+    import hosting, limits, people, auth, reviews, ai, guide, nearby  # noqa: E401
+    for mod in (hosting, limits, people, auth, reviews, ai, guide, nearby):
         importlib.reload(mod)
     import server
     server = importlib.reload(server)
@@ -296,7 +297,7 @@ def a_real_file(folder):
 
 
 def route_requests():
-    """One request for every one of the 35 URL rules, and the codes that are right for it."""
+    """One request for every one of the 37 URL rules, and the codes that are right for it."""
     trip = {"id": "trip1", "name": "Test trip", "updatedAt": "2026-12-17T00:00:00Z", "days": []}
     areas = {"Ribeira": [{"name": "Ribeira Square", "type": "sightseeing", "cost": 0}]}
     return [
@@ -330,6 +331,8 @@ def route_requests():
         ("POST", "/api/reviews", {"rating": 5, "text": "A lovely planner to use.", "name": "T"}, {200, 503}),
         ("GET", "/api/me", None, {200}),
         ("POST", "/api/signup", {"name": "Test", "email": "t@example.test", "password": "longpassword1"}, {200, 503}),
+        ("GET", "/auth/google", None, {303}),               # (off: these runs use the original accounts)
+        ("GET", "/auth/callback", None, {303}),
         ("GET", "/api/my/trips", None, {200, 503}),
         ("PUT", "/api/my/trips/trip1", trip, {200, 503}),
         ("DELETE", "/api/my/trips/trip1", {}, {200, 503}),
@@ -340,10 +343,10 @@ def route_requests():
 
 
 class RouteInventory(Base):
-    def test_inventory_has_35_rules(self):
+    def test_inventory_has_37_rules(self):
         server = load_backend(LOCAL, self.tmp)
         rules = list(server.app.url_map.iter_rules())
-        self.assertEqual(len(rules), 35)
+        self.assertEqual(len(rules), 37)
         self.assertEqual(len([r for r in rules if r.rule.startswith("/api/")]), 18)
         covered = set()
         for method, path, *_ in route_requests():
@@ -428,7 +431,7 @@ class StaticFiles(Base):
         self.assertIn("immutable", json.dumps(cfg["headers"][0]))
         # the function must still contain everything Flask reads at run time
         globs = cfg["functions"]["server.py"]["excludeFiles"].strip("{}").split(",")
-        needed = ["server.py", "people.py", "nearby.py", "guide.py", "ai.py", "reviews.py", "data.py", "hosting.py",
+        needed = ["server.py", "auth.py", "people.py", "nearby.py", "guide.py", "ai.py", "reviews.py", "data.py", "hosting.py",
                   "limits.py", "requirements.txt", "site/index.html", "website/index.html", "website/privacy.html",
                   "website/reviews.html", "website/styles.css", "website/script.js", "website/globe.js",
                   "website/countries.json", "website/reviews.js", "public/assets"]
