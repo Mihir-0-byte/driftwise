@@ -10,6 +10,7 @@ import concurrent.futures
 import contextlib
 import datetime
 import hashlib
+import html
 import io
 import json
 import os
@@ -46,6 +47,7 @@ class FakeAuth:
 
     def __init__(self):
         self.emails, self.email_delay = [], 0
+        self.site, self.delivered = "http://localhost:5000", lambda mail: None      # what happens with an email, as a person would get it
         self.google_email = "gita@example.test"         # who Google says it is, when a browser visits
         self.favorites = []                 # (user id, place)
         self.links = {}                     # confirmation links: (token_hash, type) -> user id
@@ -104,7 +106,7 @@ class FakeAuth:
     def add_user(self, email, password=PASSWORD, provider="email", confirmed=True, name="Asha"):
         user = {"id": str(uuid.uuid4()), "email": email, "password": password if provider == "email" else None,
                 "email_confirmed_at": "2026-12-01T00:00:00Z" if confirmed else None,
-                "created_at": now_text(), "last_sign_in_at": None, "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
+                "created_at": now_text(), "updated_at": now_text(), "last_sign_in_at": None, "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
         self.users[user["id"]] = user
         self.profiles[user["id"]] = {"id": user["id"], "display_name": name, "home_currency": "USD"}      # (the database trigger does this)
         return user
@@ -151,6 +153,12 @@ class FakeAuth:
     @staticmethod
     def row_id(trip):
         return str(uuid.uuid5(uuid.NAMESPACE_OID, trip["user_id"] + trip["client_id"]))
+
+    def deliver(self, kind, to, link):
+        """An email as Supabase would write it, from our own text in supabase/emails."""
+        file, subject = {"email": ("confirm.html", "Confirm your email for Driftwise"), "recovery": ("reset.html", "Choose a new Driftwise password")}[kind]
+        text = (pathlib.Path(__file__).resolve().parent.parent / "supabase" / "emails" / file).read_text(encoding="utf-8").replace("{{ .SiteURL }}", self.site).replace("{{ .TokenHash }}", link)
+        self.delivered({"to": to, "subject": subject, "html": text, "link": html.unescape(re.search('href="([^"]+)"', text)[1])})
 
     def count(self, what):
         return sum(1 for c in self.calls if c[1].startswith(what))
@@ -329,6 +337,7 @@ class FakeAuth:
                 link = secrets.token_hex(16)
                 self.links[(link, "recovery")] = user["id"]
                 self.emails.append((user["email"], link))
+                self.deliver("recovery", user["email"], link)
             return 200, {}
         if path == "user" and method == "PUT":
             user, rest = self._who(token)
@@ -347,6 +356,9 @@ class FakeAuth:
             if any(u["email"] == body["email"] for u in self.users.values()):
                 return 200, {"id": str(uuid.uuid4()), "email": body["email"], "identities": []}   # hidden on purpose
             user = self.add_user(body["email"], body["password"], confirmed=False, name=body["data"]["display_name"])
+            link = secrets.token_hex(28)
+            self.links[(link, "email")] = user["id"]
+            self.deliver("email", user["email"], link)
             return 200, self._public(user)
         if path == "token" and grant == "password":
             user = next((u for u in self.users.values() if u["email"] == body["email"]), None)

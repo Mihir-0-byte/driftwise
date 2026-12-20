@@ -127,8 +127,9 @@ These are done by hand in the dashboards. Never put a key in this file or in cha
    `{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=email`
    and the "Reset password" template to:
    `{{ .SiteURL }}/auth/reset?token_hash={{ .TokenHash }}&type=recovery`
-   Until then, Supabase's own email service only writes to the project's team members,
-   a few times an hour: enough to test with your own address, not for the public.
+   The complete texts are in `supabase/emails/`. New Free projects can only change them
+   after setting up their own sender. Until then, Supabase's own email service only
+   writes to the project's team members, two an hour, with its own links.
 
 ## Supabase's limits and our shared address (decide before launch)
 

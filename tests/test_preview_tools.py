@@ -675,6 +675,454 @@ class CleaningUp(StressBase):
         self.assertIn("Clean-up: 32 of 32 passed", text)
 
 
+class RealEmails(StressBase):
+    """The email test, rehearsed with made-up emails written from the real texts."""
+    BASE, OURS = "tester@example.test", "tester+mailtest@example.test"
+    FIRST, NEW = "first long phrase 1", "second long phrase 2"
+
+    def setUp(self):
+        super().setUp()
+        for name, file in (("EMAILS_SENT", "emails.json"), ("EMAIL_STEPS", "steps.json")):
+            p = mock.patch.object(cp, name, pathlib.Path(self.tmp, file))
+            p.start()
+            self.addCleanup(p.stop)
+        self.mails = []
+        self.fake.site, self.fake.delivered = "http://localhost", self.mails.append
+        self.server = cp.load_site((tb, self.keys, self.tmp))
+
+    @contextlib.contextmanager
+    def test_site(self, practice=True, base=BASE):
+        with cp.Guard("127.0.0.1", "localhost") as guard, cp.keeping_record(practice), cp.Watch(self.fake.url, practice) as self.watch:
+            self.door = cp.start_mail_test(self.keys, self.watch, self.server, base)
+            self.one, self.two = self.browser("One"), self.browser("Two")
+            yield self.door
+            self.assertEqual(guard.refused, [])
+        self.others_same()
+        self.assertFalse(any(c[0] == "DELETE" for c in self.fake.calls + self.fake.rest_calls))
+    test_site.__test__ = False
+
+    def browser(self, name):
+        client = self.server.app.test_client()
+        client.environ_base.update(HTTP_USER_AGENT=name, HTTP_ORIGIN="http://localhost")
+        return client
+
+    def api(self, client, path, **body):
+        return client.post(path, json=body).status_code
+
+    def signup(self, client=None, email=OURS, password=FIRST):
+        return self.api(client or self.one, "/api/signup", name="Test", email=email, password=password)
+
+    def login(self, client, password, email=OURS):
+        return self.api(client, "/api/login", email=email, password=password)
+
+    def reload(self, client):
+        client.get("/plan", headers={"Sec-Fetch-Mode": "navigate"})
+        return client.get("/api/me").get_json()["person"]
+
+    def link(self):
+        parts = cp.urllib.parse.urlsplit(self.mails[-1]["link"])
+        return parts.path, dict(cp.urllib.parse.parse_qsl(parts.query))
+
+    def open(self, client):
+        path, query = self.link()
+        return client.get(path, query_string=query).status_code
+
+    def confirm(self, client=None):
+        path, query = self.link()
+        return (client or self.one).post(path, data=query).status_code
+
+    def choose(self, password, client=None):
+        path, query = self.link()
+        return (client or self.one).post(path, data={"token_hash": query["token_hash"], "password": password, "again": password}).status_code
+
+    def up_to_signed_in(self):
+        self.assertEqual((self.signup(), self.open(self.one), self.confirm(), self.login(self.one, self.FIRST), self.login(self.two, self.FIRST)), (202, 200, 200, 200, 200))
+
+    def the_whole_walk(self):
+        self.assertEqual(self.signup(), 202)
+        self.assertEqual([m["to"] for m in self.mails], [self.OURS])
+        self.assertEqual(self.login(self.one, self.FIRST), 403)
+        self.assertEqual(self.open(self.one), 200)
+        self.assertEqual(self.confirm(), 200)
+        self.assertIsNone(self.reload(self.one), "confirming signs nobody in")
+        self.assertEqual(self.confirm(), 400)
+        self.assertEqual((self.login(self.one, self.FIRST), self.login(self.two, self.FIRST)), (200, 200))
+        self.assertTrue(self.reload(self.one))
+        self.assertTrue(self.reload(self.two))
+        self.assertEqual(self.signup(self.browser("Three"), password="something else 3"), 202)
+        self.assertEqual(self.api(self.one, "/api/password/forgot", email=self.door.account.nobody), 200)
+        self.assertEqual(len(self.mails), 1)
+        self.assertEqual(self.api(self.one, "/api/password/forgot", email=self.OURS), 200)
+        self.assertEqual((len(self.mails), self.link()[0]), (2, "/auth/reset"))
+        self.assertEqual(self.open(self.one), 200)
+        self.assertTrue(self.reload(self.two), "opening the link changes nothing")
+        self.assertEqual(self.choose(self.NEW), 200)
+        self.assertIsNone(self.reload(self.two))
+        self.assertEqual(self.login(self.one, self.FIRST), 401)
+        self.assertEqual(self.choose("third long phrase 3"), 400)
+        self.assertEqual(self.login(self.one, self.NEW), 200)
+
+    def test_the_whole_walk(self):
+        with self.test_site() as door:
+            _, text = quietly(self.the_whole_walk)
+            ok, last = quietly(cp.check_mail, door)
+        self.assertTrue(ok, text + last)
+        self.assertIn("Email test: 20 of 20 passed", last)
+        self.assertEqual(list(door.seen), list(cp.MAIL_STEPS), "each step seen, in this order")
+        self.assertEqual((door.scope.emails, len(self.mails)), (3, 2), "at most three asked for (one answer was silent), two really sent")
+        self.assertEqual(len(self.fake.users), 3)
+
+    def test_the_real_way_records_nothing_private(self):
+        with self.assertRaisesRegex(cp.Stop, "locked"), self.test_site(practice=False):
+            pass
+        self.assertEqual({c[0] for c in self.fake.calls}, {"GET"}, "locked: only looked at")
+        with mock.patch.object(cp, "REAL_EMAILS_UNLOCKED", True), self.test_site(practice=False) as door:
+            _, text = quietly(self.the_whole_walk)
+            self.assertTrue(quietly(cp.check_mail, door)[0])
+            private = [*self.fake.users, self.OURS, "tester", door.account.nobody, self.FIRST, self.NEW, *(m["link"].split("token_hash=")[1].split("&")[0] for m in self.mails), "fake-secret", "eyJ"]
+        noted = self.record.read_text(encoding="utf-8")
+        for p in private:
+            self.assertNotIn(p, noted + text)
+        self.assertIn("EMAIL  this may send one: at most 3 of 4", noted)
+
+    def test_the_menu_is_locked(self):
+        answers = iter(["10", "11", "4"])
+        with mock.patch.object(cp, "ask_for_keys", return_value=dict(self.keys)), mock.patch("builtins.input", lambda _="": next(answers)), mock.patch.object(cp, "start_site") as started:
+            _, text = quietly(cp.main, ["menu"])
+        self.assertIn("Locked until approval F. Nothing was done.", text)
+        self.assertIn("First start the email test (10).", text)
+        started.assert_not_called()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_only_the_test_address(self):
+        """Nothing else gets as far as the site's own code, so not even a counting row is written."""
+        with self.test_site() as door:
+            def tries():
+                before = len(self.fake.rate), json.dumps(self.fake.users), [c for c in self.fake.calls if c[0] != "GET"]
+                for email in ("owner@example.test", self.BASE, "tester+other@example.test", "tester+mailtest@example.com", "", None, ["x"]):
+                    self.assertEqual((self.signup(email=email), self.login(self.one, "x" * 12, email), self.api(self.one, "/api/password/forgot", email=email)), (403, 403, 403), email)
+                self.assertEqual((self.signup(email=door.account.nobody), self.login(self.one, "x" * 12, door.account.nobody)), (403, 403))
+                for method, path in (("get", "/auth/google"), ("get", "/tool/test-trip"), ("put", "/api/my/trips/t1"), ("delete", "/api/my/trips/t1"), ("put", "/api/my/favorites/kyoto"), ("put", "/api/me"), ("post", "/api/me/delete"), ("post", "/api/reviews"), ("post", "/api/ask")):
+                    self.assertEqual(getattr(self.one, method)(path, **({} if method == "get" else {"json": {}})).status_code, 403, path)
+                self.assertEqual((len(self.fake.rate), json.dumps(self.fake.users), [c for c in self.fake.calls if c[0] != "GET"]), before)
+            quietly(tries)
+        self.assertEqual(self.mails, [])
+
+    def test_the_second_guard_too(self):
+        """If the site itself asked for something else, it wouldn't be sent either."""
+        with self.test_site() as door:
+            quietly(self.up_to_signed_in)
+            changes = lambda: [c for c in self.fake.calls + self.fake.rest_calls if c[0] != "GET"]
+            before, token = changes(), next(iter(door.scope.tokens))
+            for method, path, body, t in (("POST", "/auth/v1/signup", {"email": "owner@example.test"}, None), ("POST", "/auth/v1/recover", {"email": "owner@example.test"}, None), ("POST", "/auth/v1/recover", {"email": self.BASE}, None),
+                                          ("POST", "/auth/v1/token?grant_type=password", {"email": "owner@example.test"}, None), ("POST", "/auth/v1/token?grant_type=refresh_token", {"refresh_token": "x"}, None), ("POST", "/auth/v1/token?grant_type=pkce", {}, None),
+                                          ("PUT", "/auth/v1/user", {"password": "x"}, "someone-elses"), ("PUT", "/auth/v1/user", {"email": "new@example.test"}, token), ("PUT", "/auth/v1/user", {"password": "x", "email": "y"}, token), ("POST", "/auth/v1/logout", {}, "someone-elses"),
+                                          ("POST", "/auth/v1/verify", {"type": "magiclink"}, None), ("POST", "/auth/v1/otp", {"email": self.OURS}, None), ("POST", "/auth/v1/resend", {"email": self.OURS}, None), ("POST", "/auth/v1/admin/users", {}, None),
+                                          ("DELETE", "/auth/v1/admin/users/" + self.old["id"], {}, None), ("PATCH", "/rest/v1/profiles", {}, token), ("POST", "/rest/v1/trips", {}, token), ("DELETE", "/rest/v1/rate_events", {}, None)):
+                with self.assertRaises(cp.Stop, msg=path):
+                    quietly(cp.ask, self.keys, method, path, "secret" if "admin" in path or "rate" in path else "publishable", t, body)
+            self.assertEqual(changes(), before)
+
+    def test_never_more_than_four_emails_even_after_starting_again(self):
+        with self.test_site():
+            quietly(self.up_to_signed_in)
+            for _ in range(2):
+                quietly(self.api, self.one, "/api/password/forgot", email=self.OURS)
+        self.server = cp.load_site((tb, self.keys, self.tmp))
+        with self.test_site() as door:
+            self.assertEqual(door.scope.emails, 3)
+            quietly(self.api, self.one, "/api/password/forgot", email=self.OURS)
+            self.assertEqual((quietly(self.api, self.one, "/api/password/forgot", email=self.OURS)[0], quietly(self.signup)[0]), (403, 403))
+            self.assertEqual(quietly(self.api, self.one, "/api/password/forgot", email=door.account.nobody)[0], 200)
+        self.assertEqual(len(self.mails), 4)
+
+    # ---- going on after a stop
+    def stopped_after_confirming(self):
+        """What happened on 20 December 2026: the link was used in another window, and the tool closed."""
+        with self.test_site():
+            quietly(lambda: (self.signup(), self.login(self.one, self.FIRST), self.open(self.one), self.confirm()))
+        self.server = cp.load_site((tb, self.keys, self.tmp))
+        self.ours = next(u for u in self.fake.users.values() if u["email"] == self.OURS)
+        self.assertEqual(json.loads(cp.EMAIL_STEPS.read_text()), {"steps": ["signed_up", "too_early", "link_opened", "confirmed"], "created": self.ours["created_at"], "confirmed": self.ours["email_confirmed_at"]})
+        self.assertEqual(json.loads(cp.EMAILS_SENT.read_text()), {"at_most": 1})
+
+    def test_going_on_after_a_stop(self):
+        self.stopped_after_confirming()
+        ours = self.ours["id"]
+        with self.test_site() as door:
+            self.assertEqual((list(door.seen), door.scope.emails), (["signed_up", "too_early", "link_opened", "confirmed"], 1))
+            self.assertIn("Open the same link once more", door.next_step())
+
+            def rest():
+                path, query = self.link()
+                self.assertEqual(self.one.get(path, query_string={"token_hash": query["token_hash"]}).status_code, 400, "a link without its end")
+                self.assertNotIn("used_link", door.seen)
+                self.assertEqual((self.open(self.one), self.confirm()), (200, 400))
+                self.assertEqual((self.login(self.one, self.FIRST), self.login(self.two, self.FIRST)), (200, 200))
+                self.assertTrue(self.reload(self.one))
+                self.assertEqual((self.api(self.one, "/api/logout"), self.signup(password="something else 3")), (200, 202))
+                self.assertEqual((self.api(self.one, "/api/password/forgot", email=door.account.nobody), self.api(self.one, "/api/password/forgot", email=self.OURS)), (200, 200))
+                self.assertEqual((self.open(self.one), self.choose(self.NEW)), (200, 200))
+                self.assertIsNone(self.reload(self.two))
+                self.assertEqual((self.login(self.one, self.FIRST), self.choose("third long phrase 3"), self.login(self.one, self.NEW)), (401, 400, 200))
+            _, text = quietly(rest)
+            ok, last = quietly(cp.check_mail, door)
+        self.assertTrue(ok, text + last)
+        self.assertIn("20 of 20 passed", last)
+        self.assertIn("That link wasn't complete", text)
+        self.assertEqual((door.scope.emails, len(self.mails), len(self.fake.users)), (3, 2, 3))
+        self.assertIn(ours, self.fake.users, "the same account")
+
+    def refuses_to_go_on(self, reason):
+        before = len(self.fake.rate), len(self.mails), [c for c in self.fake.calls if c[0] != "GET"]
+        with self.assertRaisesRegex(cp.Stop, reason), cp.Guard("127.0.0.1"), cp.Watch(self.fake.url, True) as watch:
+            try:
+                quietly(cp.start_mail_test, self.keys, watch, self.server, self.BASE)
+            finally:
+                self.assertIsNone(watch.scope, "nothing may be sent")
+        self.assertEqual((len(self.fake.rate), len(self.mails), [c for c in self.fake.calls if c[0] != "GET"]), before)
+
+    def test_going_on_only_with_the_same_account_as_it_was_left(self):
+        self.stopped_after_confirming()
+        users = {i: json.loads(json.dumps(u)) for i, u in self.fake.users.items()}
+        later = ta.now_text()
+
+        def ours(**k): self.fake.users[self.ours["id"]].update(k)
+        for change, reason in ((lambda: ours(created_at=later), "isn't the account"), (lambda: ours(email_confirmed_at=None), "state it was left in"), (lambda: ours(email_confirmed_at=later), "state it was left in"),
+                               (lambda: ours(app_metadata={"providers": ["email", "google"]}), "email only"), (lambda: ours(created_at="soon"), "can't be read"), (lambda: ours(email="someone@example.test"), "doesn't belong"),
+                               (lambda: self.fake.users.pop(self.ours["id"]), "its account isn't there"),
+                               (lambda: self.fake.users[self.old["id"]].update(last_sign_in_at=later), "used or changed"), (lambda: self.fake.users[self.old["id"]].update(updated_at=later), "used or changed"),
+                               (lambda: self.fake.users[self.earlier["id"]].update(last_sign_in_at=later), "used or changed"), (lambda: self.fake.users[self.earlier["id"]].pop("updated_at"), "can't be read"),
+                               (lambda: self.fake.users.pop(self.old["id"]), "aren't both there"), (lambda: self.fake.users.pop(self.earlier["id"]), "aren't both there")):
+            change()
+            with self.subTest(reason):
+                self.refuses_to_go_on(reason)
+            self.fake.users = {i: json.loads(json.dumps(u)) for i, u in users.items()}
+        self.assertEqual(cp.steps_so_far(cp.MailAccount(self.keys, self.BASE)), ["signed_up", "too_early", "link_opened", "confirmed"])
+
+    def test_going_on_only_with_complete_notes(self):
+        self.stopped_after_confirming()
+        steps, sent = json.loads(cp.EMAIL_STEPS.read_text()), json.loads(cp.EMAILS_SENT.read_text())
+        bad_steps = [({**steps, "steps": s}, r) for s, r in (([], "aren't right"), (["confirmed"], "aren't right"), (["signed_up", "signed_up"], "aren't right"), (["signed_up", "nonsense"], "aren't right"),
+                                                             ([*steps["steps"], "changed"], "changed already"), (["signed_up"], "state it was left in"), ([*steps["steps"], "reset_asked"], "number of emails"), (None, "aren't right"), (5, "can't be read"))]
+        bad_steps += [({**steps, "created": None}, "can't be read"), ({**steps, "confirmed": None}, "can't be read"), ({"steps": steps["steps"]}, "can't be read"), ([], "can't be read")]
+        for answer, reason in bad_steps:
+            cp.EMAIL_STEPS.write_text(json.dumps(answer))
+            with self.subTest(str(answer)[:60]):
+                self.refuses_to_go_on(reason)
+        cp.EMAIL_STEPS.write_text("not json")
+        self.refuses_to_go_on("can't be read")
+        cp.EMAIL_STEPS.unlink()
+        self.refuses_to_go_on("is missing")
+        cp.EMAIL_STEPS.write_text(json.dumps(steps))
+        for answer in ({"at_most": 0}, {"at_most": 5}, {"at_most": "1"}, {"at_most": True}, {}, []):
+            cp.EMAILS_SENT.write_text(json.dumps(answer))
+            self.refuses_to_go_on("number of emails|can't be read")
+        cp.EMAILS_SENT.unlink()
+        self.refuses_to_go_on("is missing")
+        cp.EMAILS_SENT.write_text(json.dumps(sent))
+        self.assertEqual(len(cp.steps_so_far(cp.MailAccount(self.keys, self.BASE))), 4)
+
+    def test_surprises_still_stop_it_after_going_on(self):
+        self.stopped_after_confirming()
+        with self.test_site():
+            path, query = self.link()
+            self.fake.links[(query["token_hash"], "email")] = self.ours["id"]
+            self.stops(self.confirm, "A used confirmation link worked again")
+
+    def test_signed_in_browsers_are_seen_again(self):
+        with self.test_site():
+            quietly(lambda: (self.up_to_signed_in(), self.reload(self.one)))
+        self.assertIn("stayed_in", json.loads(cp.EMAIL_STEPS.read_text())["steps"])
+        self.server = cp.load_site((tb, self.keys, self.tmp))
+        with self.test_site() as door:
+            self.assertEqual(list(door.seen), ["signed_up", "link_opened", "confirmed"])
+
+    def test_the_real_notes_are_the_four_steps(self):
+        """The notes of the stopped run, if they're on this computer."""
+        file = ROOT / "backup" / "phase-3c5-email-steps.json"
+        if not file.exists():
+            self.skipTest("only on the computer where the test was run")
+        noted = json.loads(file.read_text(encoding="utf-8"))
+        self.assertLessEqual({"signed_up", "too_early", "link_opened", "confirmed"}, set(noted["steps"]))
+        self.assertLess(cp.moment(noted["created"]), cp.moment(noted["confirmed"]))
+
+    def test_a_problem_with_sending_stops_it(self):
+        for path, status in (("recover", 429), ("recover", 500), ("signup", 500)):
+            with self.subTest(path, status=status):
+                self.server = cp.load_site((tb, self.keys, self.tmp))
+                cp.EMAILS_SENT.unlink(missing_ok=True)
+                cp.EMAIL_STEPS.unlink(missing_ok=True)
+                self.fake.users = {i: self.fake.users[i] for i in self.people}
+                with self.test_site() as door:
+                    self.fake.force[path] = (status, {"error_code": "over_email_send_rate_limit"})
+                    go = (lambda: self.signup()) if path == "signup" else lambda: self.api(self.one, "/api/password/forgot", email=self.OURS)
+                    quietly(go)
+                    self.fake.force.clear()
+                    self.assertTrue(door.scope.stopped)
+                    self.assertEqual((quietly(go)[0], self.mails), (403, []), "not tried again")
+                    self.assertFalse(quietly(cp.check_mail, door)[0])
+
+    def test_it_will_not_start_unless_everything_is_as_expected(self):
+        good = {"external": {"google": True, "email": True}, "mailer_autoconfirm": False, "disable_signup": False}
+        for change in ({"external": {"email": False}}, {"mailer_autoconfirm": True}, {"disable_signup": True}):
+            self.fake.force["settings"] = (200, {**good, **change})
+            with self.assertRaisesRegex(cp.Stop, "isn't switched on"), self.test_site():
+                pass
+        self.fake.force.clear()
+        for base in ("owner@example.test", "nobody@example.test", self.OURS, "", "x", "a b@example.test"):
+            with self.assertRaises(cp.Stop), self.test_site(base=base):
+                pass
+        extra = self.fake.add_user("surprise@example.test")
+        with self.assertRaisesRegex(cp.Stop, "doesn't belong"), self.test_site():
+            pass
+        del self.fake.users[extra["id"]], self.fake.profiles[extra["id"]]
+        cp.PROTECTED.unlink()
+        with self.assertRaisesRegex(cp.Stop, "fingerprints"), self.test_site():
+            pass
+        self.assertEqual({c[0] for c in self.fake.calls}, {"GET"})
+
+    def stops(self, job, reason):
+        _, text = quietly(job)
+        self.assertIn(f"FAIL  {reason}", text)
+        self.assertTrue(self.door.scope.stopped)
+        self.assertEqual(quietly(self.login, self.one, self.FIRST)[0], 403, "everything is stopped")
+        self.assertFalse(quietly(cp.check_mail, self.door)[0])
+
+    def test_surprises_about_confirming(self):
+        with self.test_site():          # opening the link is already enough
+            quietly(self.signup)
+            next(u for u in self.fake.users.values() if u["email"] == self.OURS)["email_confirmed_at"] = "now"
+            self.stops(lambda: self.open(self.one), "Opening the link already confirmed the address")
+
+    def test_surprise_no_confirmation_needed(self):
+        with self.test_site():
+            quietly(self.signup)
+            next(u for u in self.fake.users.values() if u["email"] == self.OURS)["email_confirmed_at"] = "now"
+            self.stops(lambda: self.login(self.one, self.FIRST), "Signing in worked before the address was confirmed here")
+
+    def test_surprise_a_link_that_works_twice(self):
+        with self.test_site():
+            def job():
+                self.signup()
+                links = dict(self.fake.links)
+                self.confirm()
+                self.fake.links.update(links)
+                self.confirm()
+            self.stops(job, "A used confirmation link worked again")
+
+    def test_surprise_the_old_password_still_works(self):
+        with self.test_site():
+            def job():
+                self.up_to_signed_in()
+                self.api(self.one, "/api/password/forgot", email=self.OURS)
+                self.choose(self.NEW)
+                next(u for u in self.fake.users.values() if u["email"] == self.OURS)["password"] = self.FIRST
+                self.login(self.one, self.FIRST)
+            self.stops(job, "Signing in worked with another password than the new one")
+
+    def test_surprise_still_signed_in_elsewhere(self):
+        with self.test_site():
+            def job():
+                self.up_to_signed_in()
+                self.api(self.one, "/api/password/forgot", email=self.OURS)
+                real = self.fake.answer
+                def keeps(method, path, *a):
+                    kept = dict(self.fake.sessions)
+                    answer = real(method, path, *a)
+                    if path.endswith(("/logout", "/user")):
+                        self.fake.sessions.update(kept)
+                    return answer
+                self.fake.answer = keeps
+                self.choose(self.NEW)
+                self.reload(self.two)
+            self.stops(job, "A browser is still signed in after the new password")
+
+    def test_surprise_an_account_to_keep_changes(self):
+        with self.test_site():
+            was = self.earlier["last_sign_in_at"]
+            self.earlier["last_sign_in_at"] = "now"
+            self.stops(self.signup, "an account to keep has changed")
+            self.earlier["last_sign_in_at"] = was
+
+    def test_a_link_for_someone_else_signs_nobody_in(self):
+        """Even a real link of another account: its session is ended before the site hears of it."""
+        self.earlier["email_confirmed_at"] = was = self.earlier["email_confirmed_at"]
+        with self.test_site() as door:
+            self.fake.links[("f" * 32, "recovery")] = self.old["id"]
+            status, text = quietly(lambda: self.one.post("/auth/reset", data={"token_hash": "f" * 32, "password": self.NEW, "again": self.NEW}).status_code)
+            self.assertEqual((status, bool(door.scope.stopped), self.fake.sessions), (400, True, {}))
+            self.assertIn("REFUSED", text)
+            self.old["email_confirmed_at"] = was        # (the made-up service notes it at every link)
+            self.assertEqual(json.loads(self.people[self.old["id"]])["password"], self.old["password"])
+            self.old["email_confirmed_at"] = json.loads(self.people[self.old["id"]])["email_confirmed_at"]
+            self.old["last_sign_in_at"] = json.loads(self.people[self.old["id"]])["last_sign_in_at"]
+
+    def test_wrong_tries_are_not_surprises(self):
+        with self.test_site() as door:
+            def job():
+                self.assertEqual(self.signup(password="short"), 400)
+                self.up_to_signed_in()
+                self.assertEqual(self.login(self.one, "not it at all"), 401)
+                self.api(self.one, "/api/password/forgot", email=self.OURS)
+                self.assertEqual(self.choose(self.FIRST), 400, "the same password")
+                self.assertEqual(self.one.post("/auth/reset", data={"token_hash": "", "password": self.NEW, "again": self.NEW}).status_code, 200)
+                self.assertEqual(self.login(self.one, self.NEW), 200)
+            _, text = quietly(job)
+            self.assertFalse(door.scope.stopped, text)
+            self.assertNotIn("FAIL", text)
+            ok, text = quietly(cp.check_mail, door)
+        self.assertIsNone(ok)
+        self.assertIn("SEEN SO FAR", text)
+
+    def test_the_emails(self):
+        """The texts: our own pages, nothing a stranger typed, nothing that's loaded from elsewhere."""
+        import re
+        for file, link in (("confirm.html", "{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&amp;type=email"), ("reset.html", "{{ .SiteURL }}/auth/reset?token_hash={{ .TokenHash }}&amp;type=recovery")):
+            text = (ROOT / "supabase" / "emails" / file).read_text(encoding="utf-8")
+            self.assertEqual((re.findall('href="([^"]+)"', text), text.count(link)), ([link], 2))
+            self.assertEqual(set(re.findall(r"\{\{.*?\}\}", text)), {"{{ .SiteURL }}", "{{ .TokenHash }}"})
+            self.assertIsNone(re.search(r"https?:|<img|<script|<style|<link|src=|url\(|onclick", text))
+            self.assertTrue(text.isascii())
+            page = self.server.app.test_client().get(link.replace("{{ .SiteURL }}", "").replace("{{ .TokenHash }}", "pkce_" + "a1" * 28).replace("&amp;", "&"))
+            self.assertEqual(page.status_code, 200)
+            self.assertIn(b"<button", page.data)
+
+    def test_the_queries_for_afterwards(self):
+        import re
+        code = re.sub(r"'(?:[^']|'')*'", "''", "\n".join(cp.email_query().splitlines()[1:])).lower()
+        self.assertTrue(code.startswith("select ") and ";" not in code and code.count("(") == code.count(")"))
+        for word in ("insert", "update", "delete", "create", "alter", "drop", "grant", "truncate", "set", "call", "do", "into", "encrypted_password"):
+            self.assertIsNone(re.search(rf"\b{word}\b", code), word)
+        kept = {"other_accounts": "2 / a", "other_profiles": "2 / b", "other_trips": "1 / c", "other_favorites": "0 / none"}
+        new = {"new_accounts": "1", "new_with_test_address": "1", "new_confirmed": "1", "new_with_email_only": "1", "new_profiles": "1", "new_trips": "0", "new_favorites": "0"}
+        good = {**kept, **new, "trips_changed_by_someone_else": "0"}
+        self.assertEqual(set(good), set(re.findall(r"^  '(\w+)', ", cp.email_query(), re.M)))
+        file, after = pathlib.Path(self.tmp, "answer.json"), pathlib.Path(self.tmp, "after.json")
+        after.write_text(json.dumps({**kept, "check_trips": "3"}))
+        with mock.patch.object(cp, "AFTER_TEST", after):
+            def verdict(answer, *more):
+                file.write_text(json.dumps(answer))
+                return quietly(cp.main, ["check-email", str(file), *more])[0]
+            self.assertEqual((verdict(good), verdict({**good, **dict.fromkeys(new, "0")}, "before"), verdict(good, "before")), (0, 1 - 1, 1))
+            for k in good:
+                self.assertEqual((verdict({**good, k: "9"}), verdict({n: v for n, v in good.items() if n != k})), (1, 1), k)
+
+    def test_practice_from_the_menu(self):
+        port, real_start = {}, cp.start_site
+
+        def started(server, _):
+            web = real_start(server, 0)
+            port["is"] = web.server_port
+            return web
+        answers = iter(["10", "gita@example.test", "11", "4"])
+        with mock.patch.object(cp, "hidden", side_effect=list(cp.PRACTICE_KEYS.values())), mock.patch("builtins.input", lambda _="": next(answers)), mock.patch.object(cp, "start_site", started):
+            code, text = quietly(cp.main, ["menu", "--practice"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("gita+mailtest@example.test", text)
+        self.assertIn("SEEN SO FAR  0 of 16 steps", text)
+
+
 class Staying(ToolBase):
     """It can't reach, or be talked into reaching, anything else."""
 

@@ -8,6 +8,8 @@
 #             in 25 rounds, tries to reach one person's data as another. DELETES NOTHING
 #   sql       prints the read-only query that describes the database
 #   clean-up  deletes those three accounts, from an exact list. Nothing else can be deleted
+#   email test   signing up, confirming and a forgotten password, with real emails to one address
+#   email-sql    prints the read-only query for afterwards; check-email checks its saved answer
 #   stress-owners   prints the read-only query about the three accounts and everyone else
 #   inventory-sql   prints the read-only query that makes that list
 #   verify    checks a saved answer to that query against everything noted after the test
@@ -25,6 +27,7 @@ import contextlib
 import datetime
 import getpass
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -52,7 +55,7 @@ REAL_PROFILE_UNLOCKED = False       # changing a name or home currency
 REAL_STRESS_UNLOCKED = False        # approval D, done once on 20 December 2026; locked again (see Scope for all it may send)
 REAL_CREATING_UNLOCKED = False      # approval D, done once on 20 December 2026; locked again. Never allows deleting
 REAL_DELETING_UNLOCKED = False      # approval E, done once on 20 December 2026; locked again: deleting the three accounts of that test (see CleanScope for all it may send)
-REAL_EMAILS_UNLOCKED = False        # approval F: sign-up, confirmation and password emails
+REAL_EMAILS_UNLOCKED = False        # approval F, done on 20 December 2026; locked again: sign-up, confirmation and password emails
 
 # The only things the trips test may touch, all in the dedicated test account
 MAX_SIGN_INS = 2
@@ -77,6 +80,10 @@ AFTER_TEST = ROOT / "backup" / "phase-3c5-owners-after-stress.json"
 REFERENCE = ROOT / "backup" / "phase-3c5-cleanup-reference.json"
 PREFLIGHT = ROOT / "backup" / "phase-3c5-cleanup-preflight.json"
 PREFLIGHT_MINUTES = 30
+# How many emails the email test may have caused so far (a number, nothing else).
+EMAILS_SENT = ROOT / "backup" / "phase-3c5-emails.json"
+# Which of its steps were seen, and when its account was made and confirmed: to go on after a stop.
+EMAIL_STEPS = ROOT / "backup" / "phase-3c5-email-steps.json"
 _record = None
 
 
@@ -207,13 +214,16 @@ class Watch:
     @contextlib.contextmanager
     def testing(self, scope):
         """For the simultaneous-save test and its clean-up: only what `scope` allows, instead of the other locks."""
-        if not self.practice and not scope.unlocked():
-            raise Stop("This is locked. Nothing was sent.")
-        self.scope = scope
+        self.begin(scope)
         try:
             yield scope
         finally:
             self.scope = None
+
+    def begin(self, scope):
+        if not self.practice and not scope.unlocked():
+            raise Stop("This is locked. Nothing was sent.")
+        self.scope = scope
 
     def change(self, opener, request, parts, *a, **k):
         method, database = request.get_method(), parts.path.startswith("/rest/v1/")
@@ -252,7 +262,7 @@ class Watch:
             found = json.loads(raw) if raw.strip() else None
             rows = len(found) if database and isinstance(found, list) else None
         self.note(what, database, status, rows)
-        if name == "token":
+        if name == "token" or self.scope and name == "verify":
             self.who_signed_in(opener, request, found, *a, **k)
         return _Answer(status, raw)
 
@@ -260,16 +270,19 @@ class Watch:
         """Only the dedicated test account may go on. Anyone else's sign-in is ended at once,
         before the site hears about it."""
         user = answer.get("user") or {}
-        if self.only and not self.only.is_test_account(user):
+        account = getattr(self.scope, "account", None)
+        if self.only and not self.only.is_test_account(user) or account and not account.is_ours(user):
             say("  REFUSED: that isn't the dedicated test account. That sign-in is ended; nothing else was done. Report this.")
+            if account:
+                self.scope.stopped = "another account signed in"
             parts = urllib.parse.urlsplit(request.full_url)
             end = urllib.request.Request(f"{parts.scheme}://{parts.netloc}/auth/v1/logout?scope=local", data=b"", method="POST",
                                          headers={**request.headers, "Authorization": f"Bearer {answer.get('access_token')}"})
             with contextlib.suppress(OSError):
-                self.change(opener, end, urllib.parse.urlsplit(end.full_url), *a, **k)
+                self.real(opener, end, None, *a, **k).close()
             raise urllib.error.HTTPError(request.full_url, 403, "refused", {}, io.BytesIO(b'{"error_code": "not_the_test_account"}'))
         if self.scope:
-            self.scope.tokens.add(answer.get("access_token"))
+            (self.scope.signed_in if account else lambda found: self.scope.tokens.add(found.get("access_token")))(answer)
             return
         self.tokens = {**answer, "got": time.time()}
 
@@ -281,6 +294,8 @@ class Watch:
             failed = database and not (200 <= status < 300 or status == 409 or (self.provoking and 400 <= status < 500))
             self.paused = self.paused or failed
             say(f"  WRITE {self.writes}  {what}  answer {status or 'none'}" + (f", {rows} row{'' if rows == 1 else 's'}" if rows is not None else ""), show=not self.quiet or failed)
+            if hasattr(self.scope, "answered"):
+                self.scope.answered(what.split()[2], status)
             if failed:
                 say("  STOPPED: a database write failed. No more writes will be sent. Report this before going on.")
 
@@ -1168,6 +1183,363 @@ def clean_up(keys, watch):
 
 
 # ---------------------------------------------------------------------------
+# 4c. REAL EMAILS: SIGNING UP, CONFIRMING, AND A FORGOTTEN PASSWORD (approval F)
+# ---------------------------------------------------------------------------
+# One new account, with the Google test account's address and "+mailtest" (the same inbox,
+# but a new person to Supabase). You use the site; this notes what happens, checks it at
+# Supabase, and stops everything at the first surprise.
+
+MOST_EMAILS = 4
+MAIL_TAG = "+mailtest"
+MAIL_STEPS = {      # what must be seen -> what to do for it
+    "signed_up": ("Signing up says: check your email", "In browser 1, open /login?mode=signup and create an account with the test address."),
+    "too_early": ("Signing in before confirming is refused", "In browser 1, try to sign in now, before opening the email."),
+    "link_opened": ("Opening the emailed link changes nothing", "Open the email, and its link in browser 1. Don't press the button there yet."),
+    "confirmed": ("The button confirms the address, and signs nobody in", "Press \"Confirm my email\"."),
+    "used_link": ("A used confirmation link is refused", "Open the same link once more and press the button again."),
+    "signed_in": ("Signing in works, in two browsers", "Sign in, in browser 1 and also in browser 2."),
+    "stayed_in": ("Still signed in after F5", "Press F5 in browser 1."),
+    "same_answer": ("Signing up again gives the same answer, and no second account", "In a third window, or after signing out of browser 1, sign up again with the same address."),
+    "nobody": ("A reset for an unknown address gives the same answer", "On the sign-in page, choose \"Forgot your password?\" and enter the made-up address shown above."),
+    "reset_asked": ("A reset for the test address is asked for", "Wait a minute, then do the same with the test address."),
+    "reset_opened": ("The reset link opens our page", "Open the new email, and its link in browser 1."),
+    "changed": ("A new password is saved", "Choose a new password, different from the first."),
+    "out_everywhere": ("The other browser is signed out", "Press F5 in browser 2."),
+    "old_refused": ("The old password is refused", "Try to sign in with the old password."),
+    "used_reset": ("A used reset link is refused", "Open the reset link once more and try to choose a password."),
+    "new_works": ("The new password works", "Sign in with the new password."),
+}
+
+
+class MailAccount:
+    """The one address that may be used, and the two accounts that must stay as they are."""
+
+    def __init__(self, keys, base):
+        base = str(base or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,}", base):
+            raise Stop("That isn't the plain address of the Google test account (without a +).")
+        if not PROTECTED.exists():
+            raise Stop("The fingerprints of the accounts to keep are missing. Nothing was started.")
+        self.keys, self.protected = keys, set(json.loads(PROTECTED.read_text(encoding="utf-8"))["accounts"])
+        self.address = base.replace("@", MAIL_TAG + "@")
+        self.nobody = f"driftwise-nobody-{secrets.token_hex(4)}@example.com"
+        now = accounts(keys)
+        old = [u for u in now if mark(u["id"]) in self.protected]
+        google = [u for u in now if u not in old and (u.get("app_metadata") or {}).get("providers") == ["google"] and same_address(u.get("email")) == same_address(base)]
+        self.before = {u["id"]: mark(json.dumps(u, sort_keys=True)) for u in (*old, *google)}
+        if len(self.protected) != 1 or len(old) != 1 or len(google) != 1:
+            raise Stop("The original account and this Google test account aren't both there, exactly once. Nothing was started.")
+        if any(u["id"] not in self.before and not self.is_ours(u) for u in now) or len(now) > 3:
+            raise Stop("There's an account that doesn't belong to this test. Nothing was started.")
+
+    def is_ours(self, user):
+        return bool(user.get("id")) and user["id"] not in self.before and str(user.get("email") or "").lower() == self.address
+
+    def look(self):
+        """(the new account or None, "" or what's wrong). A read."""
+        now = accounts(self.keys)
+        ours, kept = [u for u in now if self.is_ours(u)], {u["id"]: mark(json.dumps(u, sort_keys=True)) for u in now if u["id"] in self.before}
+        wrong = ("an account to keep has changed" if kept != self.before else "there's more than one new account" if len(ours) > 1
+                 else "there's an unexpected account" if len(now) != len(kept) + len(ours) else "")
+        return (ours[0] if ours else None), wrong
+
+
+# After a stop, these are done again: which browsers were signed in is only known while the window is open
+DO_AGAIN = {"signed_in", "stayed_in"}
+
+
+def steps_so_far(account):
+    """The steps seen before the test was stopped, or [] for a new test. Going on is only allowed with
+    exactly the same account, in the state it was left in, and with the other two unchanged since
+    before it was made. Any doubt: Stop. (Reads only.)"""
+    user, wrong = account.look()
+    if not user and not EMAIL_STEPS.exists() and not EMAILS_SENT.exists() and not wrong:
+        return []
+    no = lambda why: Stop(f"The email test can't go on safely: {why}. Nothing was started.")
+    if wrong or not user:
+        raise no(wrong or "it was started before, but its account isn't there")
+    noted, sent = saved(EMAIL_STEPS, "The list of steps seen before"), saved(EMAILS_SENT, "The number of emails so far")
+    try:
+        steps, count = noted["steps"], sent["at_most"]
+        if not steps or len(set(steps)) != len(steps) or not set(steps) <= set(MAIL_STEPS) or "signed_up" not in steps:
+            raise no("the noted steps aren't right")
+        if "changed" in steps:
+            raise no("the password was changed already, and what it was isn't kept")
+        if type(count) is not int or not 1 <= count <= MOST_EMAILS or "reset_asked" in steps and count < 2:
+            raise no("the number of emails so far isn't right")
+        if moment(user["created_at"]) != moment(noted["created"]):
+            raise no("this isn't the account the steps were seen with")
+        confirmed = user.get("email_confirmed_at")
+        if bool(confirmed) != ("confirmed" in steps) or confirmed and moment(confirmed) != moment(noted["confirmed"]):
+            raise no("the account isn't in the state it was left in")
+        if (user.get("app_metadata") or {}).get("providers") != ["email"]:
+            raise no("the account doesn't sign in with email only")
+        for other in accounts(account.keys):
+            if other["id"] != user["id"] and any(moment(other[k]) >= moment(user["created_at"]) for k in ("created_at", "updated_at", "last_sign_in_at") if other.get(k) or k != "last_sign_in_at"):
+                raise no("another account was used or changed since this test began")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise no("what was noted can't be read") from None
+    return [s for s in steps if s not in DO_AGAIN]
+
+
+class MailScope:
+    """Everything the email test may send that changes something, and how often. All else is refused."""
+
+    MOST = {"POST signup": 3, "POST recover": 3, "POST verify": 10, "POST token": 20, "PUT user": 4, "POST logout": 20, "POST rate_events": 60}
+
+    def __init__(self, account):
+        self.account, self.sent, self.refused, self.lock = account, collections.Counter(), [], threading.Lock()
+        self.tokens, self.refresh, self.stopped = set(), set(), ""      # (tokens: in memory only)
+        self.emails = int(json.loads(EMAILS_SENT.read_text(encoding="utf-8"))["at_most"]) if EMAILS_SENT.exists() else 0
+
+    @staticmethod
+    def unlocked():
+        return REAL_EMAILS_UNLOCKED
+
+    def why_not(self, request, parts, method, name, grant):
+        what, body = f"{method} {name}", json.loads(request.data or b"{}")
+        token = (request.get_header("Authorization") or "").removeprefix("Bearer ")
+        if what not in self.MOST:
+            return "not part of this test"
+        with self.lock:
+            if self.stopped:
+                return "stopped after something unexpected"
+            if self.sent[what] >= self.MOST[what]:
+                return "more than was approved"
+            if name == "signup" and body.get("email") != self.account.address or name == "recover" and body.get("email") not in (self.account.address, self.account.nobody):
+                return "not the test address"
+            if name == "token" and not (grant == "password" and body.get("email") == self.account.address or grant == "refresh_token" and body.get("refresh_token") in self.refresh):
+                return "not the test account"
+            if name in ("user", "logout") and token not in self.tokens or name == "user" and set(body) != {"password"}:
+                return "not the test account"
+            if name == "verify" and body.get("type") not in ("email", "recovery"):
+                return "not part of this test"
+            if name in ("signup", "recover") and body["email"] == self.account.address:
+                if self.emails >= MOST_EMAILS:
+                    return f"{MOST_EMAILS} emails is the most that was approved"
+                self.emails += 1            # (counted before sending, and kept for the next time this is started)
+                EMAILS_SENT.write_text(json.dumps({"at_most": self.emails}), encoding="utf-8")
+                say(f"  EMAIL  this may send one: at most {self.emails} of {MOST_EMAILS}")
+            self.sent[what] += 1
+        return None
+
+    def signed_in(self, answer):
+        self.tokens.add(answer.get("access_token"))
+        self.refresh.add(answer.get("refresh_token"))
+
+    def answered(self, name, status):
+        if name in ("signup", "recover") and (status == 429 or not 200 <= status < 500):
+            self.stopped = self.stopped or f"Supabase couldn't send it (answer {status or 'none'})"
+            say(f"  STOPPED: {self.stopped}. No more emails will be asked for. Report this.")
+
+
+class MailDoor:
+    """Stands in front of the site during the email test: refuses everything else before any of the
+    site's code runs, and notes which steps were really seen. Passwords and links are compared as
+    fingerprints made with a key that's forgotten when this window is closed."""
+
+    def __init__(self, server, scope, before=()):
+        self.server, self.scope, self.account = server, scope, scope.account
+        self.resumed = bool(before)
+        self.seen, self.used, self.passwords, self.key = dict.fromkeys(before, True), set(), {}, secrets.token_bytes(32)
+        self.inside, self.reloading, self.changed_in, self.lock = set(), set(), None, threading.RLock()
+        server.app.before_request_funcs.setdefault(None, []).insert(0, self.before)
+        server.app.after_request_funcs.setdefault(None, []).append(self.after)
+
+    def print_of(self, text):
+        return hmac.new(self.key, str(text or "").encode(), hashlib.sha256).hexdigest()
+
+    def why_not(self, request):
+        method, path = request.method, request.path
+        if path == "/auth/google" or path.startswith("/tool/"):
+            return "not part of the email test"
+        if method in ("GET", "HEAD", "OPTIONS") or path in Door.HARMLESS:
+            return None
+        if self.scope.stopped:
+            return "stopped after something unexpected"
+        if path in ("/auth/confirm", "/auth/reset"):
+            return None
+        body = request.get_json(silent=True)
+        email = str(body.get("email") or "").strip().lower() if isinstance(body, dict) else ""
+        if path in ("/api/signup", "/api/login", "/api/password/forgot"):
+            if path != "/api/login" and email == self.account.address and self.scope.emails >= MOST_EMAILS:
+                return f"{MOST_EMAILS} emails is the most that was approved"
+            return None if email == self.account.address or path == "/api/password/forgot" and email == self.account.nobody else "not the test address"
+        return "not part of the email test"
+
+    def before(self):
+        from flask import jsonify, request
+        reason = self.why_not(request)
+        if reason:
+            say(f"  NOT ALLOWED YET  site: {request.method} {re.sub(r'[^a-z/]', '', request.path)[:60]}, {reason} (stopped before anything was written)")
+            return jsonify(error="This isn't part of the test. Nothing was sent or saved."), 403
+        if request.method == "GET" and request.path in self.server.APP_ROUTES and request.headers.get("Sec-Fetch-Mode", "navigate") == "navigate":
+            self.reloading.add(request.headers.get("User-Agent", ""))
+        return None
+
+    def saw(self, step):
+        if step not in self.seen:
+            self.seen[step] = True
+            user, _ = self.account.look()
+            EMAIL_STEPS.write_text(json.dumps({"steps": list(self.seen), "created": user["created_at"], "confirmed": user.get("email_confirmed_at")}), encoding="utf-8")
+            say(f"  SEEN  {MAIL_STEPS[step][0]}")
+            print(f"  NEXT  {self.next_step()}")
+
+    def surprise(self, what):
+        self.scope.stopped = self.scope.stopped or what
+        say(f"  FAIL  {what}. Everything is stopped: nothing more will be sent. Report this.")
+
+    def next_step(self):
+        return next((todo for step, (_, todo) in MAIL_STEPS.items() if step not in self.seen), "Everything was seen. Choose 11 for the last check.")
+
+    def after(self, response):
+        from flask import request
+        if request.method == "POST" and request.path in ("/api/signup", "/api/login", "/api/password/forgot", "/auth/confirm", "/auth/reset") \
+                or request.method == "GET" and request.path in ("/auth/confirm", "/auth/reset", "/api/me"):
+            try:
+                with self.lock:
+                    self.judge(request, response)
+            except Stop as e:
+                self.surprise(str(e))
+            except Exception as e:  # (never its details)
+                self.surprise(f"Unexpected problem: {type(e).__name__}")
+        return response
+
+    def judge(self, request, response):
+        path, status, browser = request.path, response.status_code, request.headers.get("User-Agent", "")
+        form, body = request.form, (request.get_json(silent=True) or {}) if request.is_json else {}
+        signs_in = any(re.match(r"driftwise_auth(_\d)?=[^;]", c) for c in response.headers.getlist("Set-Cookie"))
+        if status == 403 and path != "/api/login" or status == 429:
+            return                                          # (refused by this door, or by the site's own limits)
+        if status >= 500:
+            return self.surprise(f"The site answered {status} to {path}")
+        if path == "/api/me":
+            return self.who(browser, response)
+        if path == "/api/signup":
+            if status not in (200, 202):
+                return None                                 # (a password that's too weak, for example: try again)
+            user, wrong = self.account.look()
+            if wrong or status != 202 or signs_in or not user:
+                return self.surprise(wrong or "Signing up didn't wait for the email")
+            if user.get("email_confirmed_at"):
+                return self.saw("same_answer") if "confirmed" in self.seen else self.surprise("The address was confirmed without the email")
+            self.passwords.setdefault("first", self.print_of(body.get("password")))
+            return self.saw("signed_up")
+        if path == "/api/login":
+            return self.login(browser, status, self.print_of(body.get("password")))
+        if path == "/api/password/forgot":
+            if status == 200:
+                self.saw("nobody" if str(body.get("email")).strip().lower() == self.account.nobody else "reset_asked")
+            return None
+        if path == "/auth/confirm":
+            return self.confirm(request, status, signs_in, self.print_of(form.get("token_hash")))
+        return self.reset(request, status, signs_in, self.print_of(form.get("token_hash")), form.get("password"))
+
+    def who(self, browser, response):
+        here = bool((response.get_json() or {}).get("person"))
+        if browser in self.reloading:
+            self.reloading.discard(browser)
+            if here and "signed_in" in self.seen and "changed" not in self.seen:
+                self.saw("stayed_in")
+            elif not here and browser in self.inside and "changed" in self.seen and browser != self.changed_in:
+                self.saw("out_everywhere")
+            elif here and "changed" in self.seen and browser in self.inside:
+                self.surprise("A browser is still signed in after the new password")
+        return None
+
+    def login(self, browser, status, password):
+        user, wrong = self.account.look()
+        if wrong:
+            return self.surprise(wrong)
+        confirmed, changed = bool(user and user.get("email_confirmed_at")), "changed" in self.seen
+        if status == 200:
+            if not confirmed or "confirmed" not in self.seen:
+                return self.surprise("Signing in worked before the address was confirmed here")
+            if changed and password != self.passwords.get("new"):
+                return self.surprise("Signing in worked with another password than the new one")
+            if changed:
+                self.inside.discard(browser)                # (from now on it may be signed in again)
+                return self.saw("new_works")
+            self.inside.add(browser)
+            self.passwords.setdefault("first", password)        # (after a stop, this is where it's learned again)
+            return self.saw("signed_in") if len(self.inside) > 1 else None
+        if status == 403 and not confirmed and password == self.passwords.get("first"):
+            return self.saw("too_early")
+        if status == 401 and changed and password == self.passwords.get("first"):
+            return self.saw("old_refused")
+        if changed and password == self.passwords.get("new"):
+            return self.surprise("The new password is refused")
+        return None
+
+    def confirm(self, request, status, signs_in, link):
+        user, wrong = self.account.look()
+        confirmed = bool(user and user.get("email_confirmed_at"))
+        if wrong or signs_in:
+            return self.surprise(wrong or "The confirmation page signed someone in")
+        if request.method == "GET":
+            if status == 200 and "confirmed" not in self.seen:
+                return self.saw("link_opened") if user and not confirmed else self.surprise("Opening the link already confirmed the address")
+            if status == 400:
+                say("  NOTE  That link wasn't complete, so nothing was tried. Right-click the button in the email and copy the link's address.")
+            return None
+        if link in self.used:
+            return self.saw("used_link") if status == 400 else self.surprise("A used confirmation link worked again")
+        if self.resumed and "confirmed" in self.seen:           # (the link was used before the stop)
+            return self.saw("used_link") if status == 400 else self.surprise("A used confirmation link worked again")
+        if status == 200:
+            self.used.add(link)
+            return self.saw("confirmed") if confirmed else self.surprise("The site says confirmed, but Supabase doesn't")
+        return None
+
+    def reset(self, request, status, signs_in, link, password):
+        _, wrong = self.account.look()
+        if wrong or signs_in:
+            return self.surprise(wrong or "The reset page signed someone in")
+        if request.method == "GET":
+            return self.saw("reset_opened") if status == 200 and "changed" not in self.seen else None
+        if link in self.used:
+            return self.saw("used_reset") if status == 400 else self.surprise("A used reset link worked again")
+        if status == 200:
+            self.used.add(link)
+            self.passwords["new"], self.changed_in = self.print_of(password), request.headers.get("User-Agent", "")
+            return self.saw("changed")
+        return None
+
+
+def check_mail(door):
+    """Was every step seen, and is everything at Supabase as it should be? Reads only."""
+    missing = [s for s in MAIL_STEPS if s not in door.seen]
+    if missing and not door.scope.stopped:
+        say(f"  SEEN SO FAR  {len(door.seen)} of {len(MAIL_STEPS)} steps")
+        print(f"  NEXT  {door.next_step()}")
+        return None
+    say("Checking the email test (reads only)")
+    r = Report()
+    for step, (what, _) in MAIL_STEPS.items():
+        r.check(what, step in door.seen, "not seen yet")
+    user, wrong = door.account.look()
+    r.check("There is exactly one new account, and the two others are unchanged", user is not None and not wrong, wrong or "it isn't there yet")
+    r.check("It is confirmed, and signs in with email only", bool(user and user.get("email_confirmed_at")) and (user.get("app_metadata") or {}).get("providers") == ["email"])
+    r.check(f"At most {MOST_EMAILS} emails were asked for", door.scope.emails <= MOST_EMAILS, str(door.scope.emails))
+    r.check("Nothing unexpected happened, and nothing else was sent", not door.scope.stopped and not door.scope.refused, door.scope.stopped or "something was refused")
+    return r.finish("Email test")
+
+
+def start_mail_test(keys, watch, server, base):
+    """Checks the settings and the accounts (reads), and opens the site for this test only."""
+    status, found = ask(keys, "GET", "/auth/v1/settings")
+    if status != 200 or not isinstance(found, dict) or not (found.get("external") or {}).get("email") or found.get("mailer_autoconfirm") is not False or found.get("disable_signup") is not False:
+        raise Stop("Email sign-up, with confirmation, isn't switched on in the project. Nothing was started.")
+    account = MailAccount(keys, base)
+    before = steps_so_far(account)
+    scope = MailScope(account)
+    watch.begin(scope)
+    if before:
+        say(f"  GOING ON with the same account: {len(before)} of {len(MAIL_STEPS)} steps were seen before the stop")
+    return MailDoor(server, scope, before)
+
+
+# ---------------------------------------------------------------------------
 # 5. WHAT THE DATABASE LOOKS LIKE, BEFORE AND AFTER
 # ---------------------------------------------------------------------------
 # No key of ours may read the tables' rules and permissions, so this query is run
@@ -1266,10 +1638,10 @@ def owners_query():
     return f"-- Driftwise: who owns the test trips and favourites. Reads only: numbers, nothing personal.\nselect jsonb_build_object(\n  {body}\n)::text as owners"
 
 
-def stress_lines():
+def stress_lines(made=None):
     """After the simultaneous-save test: the three accounts' own things in numbers, and one
     fingerprint of everything that belongs to anyone else (the same before and after)."""
-    made = f"(select id from auth.users where email like '{ADDRESS}%@example.com')"
+    made = made or f"(select id from auth.users where email like '{ADDRESS}%@example.com')"
     theirs = lambda table, column: f"(select count(*)::text || ' / ' || coalesce(left(md5(string_agg(t::text, '|' order by t::text)), 12), 'none') from public.{table} t where t.{column} not in {made})"
     lines = {
         "check_accounts": f"(select count(*)::text from {made} m)",
@@ -1289,6 +1661,42 @@ def stress_lines():
 def stress_query():
     body = ",\n  ".join(f"'{k}', {v}" for k, v in stress_lines().items())
     return f"-- Driftwise: the three throwaway accounts, and everyone else. Reads only: numbers and fingerprints.\nselect jsonb_build_object(\n  {body}\n)::text as owners"
+
+
+# The email test's account is the only one made after the clean-up (20 December 2026, 07:30 UTC)
+EMAIL_SINCE = "2026-12-20 07:30:00+00"
+
+
+def email_query():
+    made = f"(select id from auth.users where created_at >= '{EMAIL_SINCE}')"
+    lines = {k: v for k, v in stress_lines(made).items() if k.startswith("other_") or k == "trips_changed_by_someone_else"}
+    lines["new_accounts"] = f"(select count(*)::text from {made} m)"
+    lines["new_with_test_address"] = f"(select count(*)::text from auth.users where id in {made} and email like '%{MAIL_TAG}@%')"
+    lines["new_confirmed"] = f"(select count(*)::text from auth.users where id in {made} and email_confirmed_at is not null)"
+    lines["new_with_email_only"] = f"(select count(*)::text from auth.users where id in {made} and raw_app_meta_data->'providers' = jsonb_build_array('email'))"
+    lines["new_profiles"] = f"(select count(*)::text from public.profiles where id in {made})"
+    lines["new_trips"] = f"(select count(*)::text from public.trips where user_id in {made})"
+    lines["new_favorites"] = f"(select count(*)::text from public.favorites where user_id in {made})"
+    body = ",\n  ".join(f"'{k}', {v}" for k, v in lines.items())
+    return f"-- Driftwise: the email test's account, and everyone else. Reads only: numbers and fingerprints.\nselect jsonb_build_object(\n  {body}\n)::text as emails"
+
+
+def verify_mail(file, finished=True):
+    """A saved answer to email_query. Before the test (finished=False) there may be no new account."""
+    found, after, r = saved(file, "The answer of the database"), saved(AFTER_TEST, "What was noted after the test"), Report()
+    kept = [k for k in after if k.startswith("other_")]
+    want = {"new_accounts": "1", "new_with_test_address": "1", "new_confirmed": "1", "new_with_email_only": "1", "new_profiles": "1", "new_trips": "0", "new_favorites": "0"}
+    if not finished:
+        want = dict.fromkeys(want, "0")
+    complete = isinstance(found, dict) and set(found) == {*kept, *want, "trips_changed_by_someone_else"} and len(kept) == 4
+    r.check("The answer is complete", complete)
+    if complete:
+        for k in kept:
+            r.check(f"{k}: exactly as before", found[k] == after[k], "it changed")
+        for k, v in want.items():
+            r.check(f"{k}: {v}", found[k] == v, str(found[k])[:20])
+        r.check("No trip was changed by someone else", found["trips_changed_by_someone_else"] == "0")
+    return r.finish("After the email test" if finished else "Before the email test")
 
 
 def inventory_lines():
@@ -1645,7 +2053,7 @@ def need_real_unlocked():
 
 
 def menu(practice, port):
-    global PROTECTED, STRESS_ACCOUNTS, INVENTORY, AFTER_TEST, REFERENCE, PREFLIGHT
+    global PROTECTED, STRESS_ACCOUNTS, INVENTORY, AFTER_TEST, REFERENCE, PREFLIGHT, EMAILS_SENT, EMAIL_STEPS
     service = practice_service() if practice else contextlib.nullcontext((None, None, None))
     with service as (fake, tb, folder), keeping_record(practice):
         keys = ask_for_keys(practice, fake and fake.url)
@@ -1656,9 +2064,10 @@ def menu(practice, port):
             PROTECTED, STRESS_ACCOUNTS = pathlib.Path(folder, "protected.json"), pathlib.Path(folder, "stress.json")
             INVENTORY, AFTER_TEST = pathlib.Path(folder, "inventory.json"), pathlib.Path(folder, "after.json")
             REFERENCE, PREFLIGHT = pathlib.Path(folder, "reference.json"), pathlib.Path(folder, "preflight.json")      # (deleted with the practice folder)
+            EMAILS_SENT, EMAIL_STEPS = pathlib.Path(folder, "emails.json"), pathlib.Path(folder, "steps.json")
             existing = fake.add_user("existing@example.test", name="Someone Else")       # (an account that was there before)
         with settings_in_memory(keys), Watch(keys["SUPABASE_URL"], practice) as watch:
-            server = door = None
+            server = door = mail = None
             def lock(unlocked, until): return "" if practice or unlocked else f"   [locked until {until}]"
             while True:
                 print(f"\n  1  Check the project and the keys (reads only)\n  2  Start the site on http://localhost:{port}, for the test account only{lock(REAL_SIGN_IN_UNLOCKED, 'approved')}\n"
@@ -1666,7 +2075,8 @@ def menu(practice, port):
                       f"  5  After signing in: check the test account (reads only)\n  6  After signing out: check that it worked\n"
                       f"  7  Clean up: delete those three throwaway accounts{lock(REAL_DELETING_UNLOCKED, 'approval E')}\n"
                       f"  8  Hold the next save from each browser, and let both go at once{lock(REAL_TRIPS_UNLOCKED, 'approved')}\n"
-                      f"  9  Check the test trips and favourites (reads only)")
+                      f"  9  Check the test trips and favourites (reads only)\n"
+                      f" 10  Email test: start the site for one new address{lock(REAL_EMAILS_UNLOCKED, 'approval F')}\n 11  Email test: what was seen so far, and the last check (reads only)")
                 choice = input("Choose: ").strip()
                 print()
                 if choice in ("5", "6", "8", "9") and not watch.only:
@@ -1686,6 +2096,25 @@ def menu(practice, port):
                     check_account(keys, watch.only, watch.tokens, door)
                 elif choice == "6":
                     check_signed_out(keys, watch.only, watch.tokens, door)
+                elif choice == "10" and not practice and not REAL_EMAILS_UNLOCKED:
+                    print("  Locked until approval F. Nothing was done.")
+                elif choice == "10":
+                    if web:
+                        print("  Stop first (4), then start again and choose 10 before starting the site.")
+                        continue
+                    if practice:        # (the earlier Google test account, as in the real project)
+                        fake.add_user("gita@example.test", provider="google", name="Earlier Test")
+                        PROTECTED.write_text(json.dumps({"accounts": [mark(existing["id"])]}), encoding="utf-8")
+                        fake.site, fake.delivered = f"http://localhost:{port}", lambda mail: print(f"\n  A MADE-UP EMAIL ARRIVED: {mail['subject']}\n  Its link: {mail['link']}")
+                        print("  In practice, type gita@example.test. The made-up emails appear in this window.")
+                    server = server or load_site((tb, keys, folder) if practice else None)
+                    mail = start_mail_test(keys, watch, server, input("Address of the Google test account, without a + (not saved): "))
+                    web = start_site(server, port)
+                    say(f"  Only the new test address can be used. Accounts left alone: {len(mail.account.before)}. Emails asked for so far: {mail.scope.emails} of {MOST_EMAILS}.")
+                    print(f"  The test address:           {mail.account.address}\n  An address without account: {mail.account.nobody}\n"
+                          f"  Use two different browsers, each with a private window, and open http://localhost:{port}\n  NEXT  {mail.next_step()}")
+                elif choice == "11":
+                    check_mail(mail) if mail else print("  First start the email test (10).")
                 elif choice == "7" and not practice and not REAL_DELETING_UNLOCKED:
                     print("  Locked until approval E. Nothing was done.")
                 elif choice == "7":
@@ -1742,7 +2171,7 @@ def menu(practice, port):
 
 def main(args=None):
     parser = argparse.ArgumentParser(description="Checks Driftwise against the test project. Keys are never options: they're asked for, hidden.")
-    parser.add_argument("job", choices=["menu", "sql", "owners", "stress-owners", "inventory-sql", "verify", "compare"])
+    parser.add_argument("job", choices=["menu", "sql", "owners", "stress-owners", "inventory-sql", "verify", "email-sql", "check-email", "compare"])
     parser.add_argument("files", nargs="*", help="compare: BEFORE AFTER, or just one file to compare with what was measured on 19 December 2026")
     parser.add_argument("--practice", action="store_true", help="use a made-up Supabase on this computer")
     parser.add_argument("--port", type=int, default=5000)
@@ -1757,6 +2186,12 @@ def main(args=None):
             print(stress_query())
         elif o.job == "inventory-sql":
             print(inventory_query())
+        elif o.job == "email-sql":
+            print(email_query())
+        elif o.job == "check-email":        # ("before" as a second word: there's no new account yet)
+            if len(o.files) not in (1, 2) or o.files[1:] not in ([], ["before"]):
+                raise Stop("Give one file, and the word before if the test hasn't started.")
+            return 0 if verify_mail(pathlib.Path(o.files[0]), finished=len(o.files) == 1) else 1
         elif o.job == "verify":
             if len(o.files) not in (1, 2):
                 raise Stop("Give one or two files.")
