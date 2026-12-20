@@ -116,7 +116,7 @@ wait_for("Choose:", p, 2)
 press("3\r")
 wait_for("to go on:", p)
 press("create test accounts\r")
-wait_for("Making three throwaway accounts", p)
+wait_for("Three throwaway accounts", p)
 while "keeping people apart:" not in screen():
     addresses(p.pid, result["addresses"])
     if p.poll() is not None:

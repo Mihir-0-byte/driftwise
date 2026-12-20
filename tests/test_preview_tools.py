@@ -90,91 +90,226 @@ class Connect(ToolBase):
             quietly(cp.connect, {**self.keys, "SUPABASE_URL": "http://127.0.0.1:9"})
 
 
+def remove(client, trip_id, base):
+    r = client.delete(f"/api/my/trips/{trip_id}", json={}, headers={**cp.SAME_SITE, "X-Trip-Version": base})
+    return r.status_code, r.get_json()
+
+
 class Stress(ToolBase):
-    def run_it(self, rounds=2):
+    """The simultaneous-save test: exactly what was approved, a stop at the first surprise, and nothing deleted."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.fake.add_user("owner@example.test", provider="google", name="Owner")
+        self.earlier = self.fake.add_user("tester@example.test", provider="google", name="Earlier Test")
+        self.fake.trips = [{"user_id": self.earlier["id"], "client_id": "porto", "version": 3, "name": "TEST 3C5 Porto", "data": {"id": "porto"}, "updated_at": 0}]
+        self.fake.favorites = [(self.old["id"], "porto")]
+        self.people = {i: json.dumps(u, sort_keys=True) for i, u in self.fake.users.items()}
+        self.theirs = json.dumps([self.fake.trips, self.fake.favorites, self.fake.profiles])
+        protected, self.made = pathlib.Path(self.tmp, "protected.json"), pathlib.Path(self.tmp, "stress.json")
+        protected.write_text(json.dumps({"accounts": [cp.mark(self.old["id"])]}))
+        self.record = pathlib.Path(self.tmp, "record.txt")
+        for name, value in (("PROTECTED", protected), ("STRESS_ACCOUNTS", self.made), ("RECORD", self.record)):
+            p = mock.patch.object(cp, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_it(self, practice=True):
         server = cp.load_site((tb, self.keys, self.tmp))
-        with cp.Guard("127.0.0.1", "localhost") as guard:
-            ok, text = quietly(cp.stress, self.keys, server, rounds)
+        with cp.Guard("127.0.0.1", "localhost") as guard, cp.keeping_record(practice), cp.Watch(self.fake.url, practice) as self.watch:
+            ok, text = quietly(cp.stress, self.keys, server, self.watch)
         self.assertEqual(guard.refused, [])
         self.assertLessEqual(guard.reached, {"127.0.0.1", "localhost"})
+        self.assertFalse(any(c[0] == "DELETE" for c in self.fake.calls + self.fake.rest_calls), "nothing may ever be deleted")
         return ok, text
 
-    def nothing_left(self, others=0):
-        self.assertEqual((len(self.fake.users), len(self.fake.profiles)), (others, others))
-        self.assertEqual((self.fake.trips, self.fake.favorites), ([], []))
+    def others_same(self):
+        self.assertEqual({i: json.dumps(self.fake.users[i], sort_keys=True) for i in self.people}, self.people)
+        trips = [t for t in self.fake.trips if t["user_id"] in self.people]
+        profiles = {i: p for i, p in self.fake.profiles.items() if i in self.people}
+        self.assertEqual(json.dumps([trips, [f for f in self.fake.favorites if f[0] in self.people], profiles]), self.theirs)
 
-    def test_all_well_and_nothing_is_left(self):
-        mine = self.fake.add_user("me@example.test")
-        before = json.dumps(mine)
+    def stops(self, text, reason, saves, made=3):
+        """One FAIL, the right one; exactly this many saves were tried; the accounts stay."""
+        self.assertEqual(len(self.failed(text)), 1, text)
+        self.assertIn(reason, self.failed(text)[0])
+        self.assertIn(f"saves tried {saves},", text)
+        self.assertIn("STOP HERE", text)
+        self.assertEqual(len(self.fake.users), 2 + made)
+        self.assertIn(f"KEPT  {made} throwaway accounts with their data. Nothing was deleted.", text)
+
+    def test_exactly_what_was_approved(self):
         ok, text = self.run_it()
         self.assertTrue(ok, text)
-        self.assertIn("26 of 26 passed", text)
-        self.nothing_left(others=1)
-        self.assertEqual(json.dumps(self.fake.users[mine["id"]]), before, "an account it didn't make was touched")
-        deleted = {c[1] for c in self.fake.calls if c[0] == "DELETE"}
-        self.assertNotIn("admin/users/" + mine["id"], deleted)
-        self.assertNotIn("me@example.test", text)
+        self.assertEqual((cp.ROUNDS, cp.AT_ONCE), (25, 20))
+        self.assertIn("saves tried 500, accepted 25, conflicts 475, unexpected 0; rounds completed 25 of 25", text)
+        self.assertEqual(text.count("  ROUND "), 25)
+        self.assertIn("PASS  The final version is exactly 26", text)
+        self.others_same()
+        new = [i for i in self.fake.users if i not in self.people]
+        self.assertEqual(len(new), 3)
+        self.assertEqual(json.loads(self.made.read_text())["accounts"], [cp.mark(i) for i in new])
+        self.assertEqual(sorted((new.index(t["user_id"]), t["client_id"], t["version"]) for t in self.fake.trips if t["user_id"] in new), [(0, cp.CHECK_TRIP, 26), (1, cp.CHECK_TRIP, 1), (2, cp.CHECK_TRIP, 1)])
+        self.assertEqual([self.fake.profiles[i]["display_name"] for i in new], ["Check A", "Check B", "Check C"])
+        # every request that could change something, counted by the program and by the service
+        self.assertEqual(dict(self.watch.tally), {
+            ("POST admin", 200, None): 3, ("POST token", 200, None): 3, ("POST rate_events", 201, None): 3, ("POST trips", 201, 1): 3,
+            ("PATCH trips", 200, 1): 25, ("PATCH trips", 200, 0): 475 + 6, ("PATCH profiles", 200, 0): 6, ("POST trips", 403, None): 6})
+        for private in ("@example.test", "fake-secret", "sb_publishable_test", self.fake.url, *new, *self.people):
+            self.assertNotIn(private, text + self.made.read_text())
 
-    def test_it_notices_a_database_that_loses_saves(self):
-        """The whole point: if two saves could both win, it must say so."""
+    def test_the_real_way_needs_both_locks_open(self):
+        for flags in ({}, {"REAL_STRESS_UNLOCKED": True}, {"REAL_CREATING_UNLOCKED": True}, {"REAL_DELETING_UNLOCKED": True, "REAL_STRESS_UNLOCKED": True}):
+            with mock.patch.multiple(cp, **flags) if flags else contextlib.nullcontext():
+                ok, text = self.run_it(practice=False)
+            self.assertIn("The simultaneous-save test is locked. Nothing was sent.", text)
+            self.assertEqual((ok, self.fake.calls, self.fake.rest_calls), (False, [], []))
+        with mock.patch.multiple(cp, REAL_STRESS_UNLOCKED=True, REAL_CREATING_UNLOCKED=True):
+            ok, text = self.run_it(practice=False)
+        self.assertTrue(ok, text)
+        noted = self.record.read_text(encoding="utf-8")
+        self.assertEqual(noted.count("DATABASE PATCH trips  answer 200, 1 row\n"), 25)
+        self.assertEqual(noted.count("DATABASE PATCH trips  answer 200, 0 rows"), 481)
+        self.assertNotIn("answer 200, 0 rows", text.split("ROUND  1")[1].split("ROUND 25")[0], "500 lines belong in the record, not on the screen")
+
+    def test_creating_never_allows_deleting(self):
+        victim = self.earlier["id"]
+        with mock.patch.multiple(cp, REAL_STRESS_UNLOCKED=True, REAL_CREATING_UNLOCKED=True), cp.Watch(self.fake.url) as watch:
+            for scope in (contextlib.nullcontext(), watch.testing(cp.Scope())):
+                with scope:
+                    for path in (f"/auth/v1/admin/users/{victim}", "/rest/v1/rate_events?who=in.(x)", "/rest/v1/trips?user_id=eq.x", "/rest/v1/favorites?user_id=eq.x"):
+                        with self.assertRaises(cp.Stop):
+                            quietly(cp.ask, self.keys, "DELETE", path, "secret")
+        self.assertEqual((self.fake.calls, self.fake.rest_calls), ([], []))
+        self.others_same()
+
+    def test_nothing_else_gets_through_even_in_practice(self):
+        good = {"email": cp.ADDRESS + "0" * 12 + "@example.com", "password": "x" * 20, "email_confirm": True, "user_metadata": {"display_name": "x"}}
+        with cp.Watch(self.fake.url, practice=True) as watch, watch.testing(cp.Scope()) as scope:
+            def refused(*a, **k):
+                with self.assertRaises(cp.Stop):
+                    quietly(cp.ask, self.keys, *a, **k)
+            refused("POST", "/auth/v1/admin/users", "secret", body={**good, "email": "someone@example.com"})
+            refused("POST", "/auth/v1/admin/generate_link", "secret", body=good)
+            refused("PUT", f"/auth/v1/admin/users/{self.old['id']}", "secret", body=good)
+            for path in ("signup", "recover", "otp", "logout", "token?grant_type=refresh_token"):
+                refused("POST", f"/auth/v1/{path}", body=good)
+            refused("POST", "/auth/v1/token?grant_type=password", body={**good, "email": "owner@example.test"})
+            for method, table in (("PATCH", "trips"), ("POST", "trips"), ("PATCH", "profiles"), ("POST", "favorites"), ("POST", "reviews")):
+                refused(method, f"/rest/v1/{table}", token="someone-elses", body={})
+            self.assertEqual((self.fake.calls, self.fake.rest_calls), ([], []))
+            for i in range(3):
+                quietly(cp.ask, self.keys, "POST", "/auth/v1/admin/users", "secret", body={**good, "email": f"{cp.ADDRESS}{i:012}@example.com"})
+            refused("POST", "/auth/v1/admin/users", "secret", body=good)        # a fourth account
+            scope.tokens.add("t")
+            scope.sent["PATCH trips"] = cp.Scope.MOST["PATCH trips"]
+            refused("PATCH", "/rest/v1/trips?x=eq.y", token="t", body={})       # one save more than approved
+        self.assertEqual(len(self.fake.users), 5)
+        self.others_same()
+
+    def test_anything_odd_about_the_accounts_stops_it_before_it_starts(self):
+        def one_more(): self.fake.add_user("surprise@example.test")
+        def not_google(): self.fake.users[self.earlier["id"]]["app_metadata"] = {"providers": ["email"]}
+        def gone(): self.fake.users.pop(self.old["id"])
+        def no_list(): cp.PROTECTED.unlink()
+        for change in (one_more, not_google, gone, no_list):
+            users = dict(self.fake.users)
+            change()
+            count = len(self.fake.users)
+            ok, text = self.run_it()
+            self.assertFalse(ok)
+            self.assertIn("Only the two expected accounts are there", self.failed(text)[0])
+            self.assertEqual((len(self.fake.users), dict(self.watch.tally)), (count, {}), change.__name__)
+            self.fake.users = users
+            self.fake.users[self.earlier["id"]]["app_metadata"] = {"provider": "google", "providers": ["google"]}
+
+    def with_database(self, careless):
         real = self.fake.table
+        self.fake.table = lambda *a: careless(real, *a)
+        return self.run_it()
 
-        def careless(method, table, query, body, token, key):
+    def test_a_database_that_loses_saves(self):
+        """The whole point: if two saves could both win, it must say so, in the first round."""
+        def careless(real, method, table, query, body, token, key):
             if method == "PATCH" and table == "trips":
                 query = {k: v for k, v in query.items() if k not in ("version", "data->>saveId")}
             return real(method, table, query, body, token, key)
-        self.fake.table = careless
-        ok, text = self.run_it()
-        self.assertFalse(ok)
-        self.assertTrue(any("The same trip" in f for f in self.failed(text)), text)
-        self.nothing_left()
+        _, text = self.with_database(careless)
+        self.stops(text, "Round 1: one save accepted, 19 conflicts", 20)
 
-    def test_it_notices_a_limit_that_lets_too_many_in(self):
-        real = self.fake.table
-
-        def careless(method, table, query, body, token, key):
+    def test_a_conflict_that_overwrites(self):
+        """It says "conflict", but changes the trip all the same."""
+        def careless(real, method, table, query, body, token, key):
             status, answer = real(method, table, query, body, token, key)
-            if status == 400 and answer.get("code") == "P0001":
-                self.fake.trips.append({**body, "user_id": self.fake._who(token)[0]["id"], "version": 1, "updated_at": time.time()})
-                return 201, [{"version": 1}]
+            if method == "PATCH" and table == "trips" and answer == [] and "version" in query and query["version"] == "eq.3":
+                trip = next(t for t in self.fake.trips if t["client_id"] == cp.CHECK_TRIP)
+                trip["data"] = {**body["data"], "saveId": trip["data"]["saveId"]}
             return status, answer
-        self.fake.table = careless
-        ok, text = self.run_it()
-        self.assertEqual(len(self.failed(text)), 1, text)
-        self.assertIn("exactly one gets in", self.failed(text)[0])
+        _, text = self.with_database(careless)
+        self.assertRegex(self.failed(text)[0], "Round 3: (every device is told the same|the data is right afterwards)")
+        self.stops(text, "Round 3", 60)
 
-    def test_it_notices_when_people_can_see_each_other(self):
-        real = self.fake.table
+    def test_one_unexpected_answer_stops_everything(self):
+        count = []
 
-        def careless(method, table, query, body, token, key):
-            if method == "GET" and table == "trips" and token and set(query) == {"select"}:
-                return 200, [{"user_id": t["user_id"]} for t in self.fake.trips]
+        def careless(real, method, table, query, body, token, key):
+            if method == "PATCH" and table == "trips" and "version" in query:
+                count.append(1)
+                if len(count) == 47:
+                    return 500, {}
             return real(method, table, query, body, token, key)
-        self.fake.table = careless
-        ok, text = self.run_it()
-        self.assertEqual([f.split("  ")[1] for f in self.failed(text)], ["B can't see anyone else's trips"])
-        self.nothing_left()
+        _, text = self.with_database(careless)
+        self.stops(text, "Round 3: one save accepted", 60)
+        self.assertIn("1 x 503", self.failed(text)[0])
+        self.assertIn("unexpected 1;", text)
+        self.assertTrue(self.watch.paused)
 
-    def test_it_cleans_up_after_a_problem_half_way(self):
-        with mock.patch.object(cp.Stress, "new_trip", side_effect=KeyError("something private")):
+    def test_someone_elses_data_changing_meanwhile(self):
+        def during(round_number, change):
+            def careless(real, method, table, query, body, token, key):
+                if method == "PATCH" and query.get("version") == f"eq.{round_number}":
+                    change()
+                return real(method, table, query, body, token, key)
+            return careless
+        _, text = self.with_database(during(2, lambda: [t for t in self.fake.trips if t["client_id"] == cp.CHECK_TRIP][1].update(name="Oops")))
+        self.stops(text, "Round 2: the data is right afterwards  (Check B's trip changed", 40)
+
+    def test_an_existing_account_changing_meanwhile(self):
+        def careless(real, method, table, query, body, token, key):
+            if method == "PATCH" and query.get("version") == "eq.4":
+                self.earlier["last_sign_in_at"] = "now"
+            return real(method, table, query, body, token, key)
+        _, text = self.with_database(careless)
+        self.stops(text, "Round 4: the data is right afterwards  (an account from before this test changed", 80)
+
+    def test_people_who_can_see_or_change_each_other(self):
+        def sees(real, method, table, query, body, token, key):
+            if method == "GET" and table == "favorites" and token:
+                return 200, [{"user_id": self.old["id"]}]
+            return real(method, table, query, body, token, key)
+        _, text = self.with_database(sees)
+        self.stops(text, "Before: nobody sees anyone else's favorites", 0)
+
+    def test_people_who_can_change_each_other(self):
+        def changes(real, method, table, query, body, token, key):
+            if method == "PATCH" and table == "profiles":
+                return 200, [{"id": "x"}]
+            return real(method, table, query, body, token, key)
+        _, text = self.with_database(changes)
+        self.stops(text, "Before: Check B can't rename Check A", 0)
+
+    def test_a_problem_half_way_keeps_everything(self):
+        with mock.patch.object(cp.Stress, "same_trip", side_effect=KeyError("something private")):
             ok, text = self.run_it()
-        self.assertFalse(ok)
-        self.assertIn("Unexpected problem: KeyError", text)
+        self.stops(text, "Unexpected problem: KeyError", 0)
         self.assertNotIn("something private", text)
-        self.nothing_left()
-
-    def test_it_says_so_when_it_cannot_clean_up(self):
-        self.fake.force["admin/users/"] = (403, {"error_code": "not_admin"})
-        with mock.patch.object(cp.time, "sleep"):
-            ok, text = self.run_it()
-        self.assertFalse(ok)
-        self.assertEqual(sum("delete it by hand" in f for f in self.failed(text)), 3, text)
+        self.others_same()
 
     def test_no_accounts_no_test(self):
-        self.fake.force["admin/users:"] = (403, {"error_code": "not_admin"})
+        real = self.fake.answer
+        self.fake.answer = lambda method, path, *a: (403, {"error_code": "not_admin"}) if method == "POST" and path.endswith("admin/users") else real(method, path, *a)
         ok, text = self.run_it()
-        self.assertFalse(ok)
-        self.assertIn("A test account couldn't be made", text)
+        self.stops(text, "A test account couldn't be made", 0, made=0)
         self.assertEqual(self.fake.rest_calls, [])
 
 
@@ -183,7 +318,7 @@ class Staying(ToolBase):
 
     def test_only_what_was_approved_is_unlocked(self):
         flags = {n: v for n, v in vars(cp).items() if n.endswith("_UNLOCKED")}
-        self.assertEqual(flags, {"REAL_PROJECT_UNLOCKED": True, "REAL_SIGN_IN_UNLOCKED": False, "REAL_TRIPS_UNLOCKED": False, "REAL_PROFILE_UNLOCKED": False, "REAL_STRESS_UNLOCKED": False,
+        self.assertEqual(flags, {"REAL_PROJECT_UNLOCKED": True, "REAL_SIGN_IN_UNLOCKED": False, "REAL_TRIPS_UNLOCKED": False, "REAL_PROFILE_UNLOCKED": False, "REAL_STRESS_UNLOCKED": False, "REAL_CREATING_UNLOCKED": False,
                                  "REAL_DELETING_UNLOCKED": False, "REAL_EMAILS_UNLOCKED": False})
 
     def test_locked_means_nothing_happens(self):
@@ -269,7 +404,7 @@ class Watching(WatchBase):
             self.assertEqual(cp.put(self.client, {**trip, "saveId": "third"}, base)[0], 409)
             self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE)
             self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE)
-            cp.remove(self.client, "test1", "2/second")
+            remove(self.client, "test1", "2/second")
             self.client.post("/api/logout", json={}, headers=cp.SAME_SITE)
         watch, text, record = self.during(job)
         notes = [line.split("WRITE ")[1].split("  ", 1)[1] for line in record.splitlines() if "WRITE " in line]
@@ -528,7 +663,7 @@ class Dedicated(WatchBase):
                 self.assertEqual(len(self.fake.favorites), count)
                 self.assertTrue(cp.check_things(self.keys, test, watch.tokens, door))
             self.assertIn("Delete the conflicting copy", door.next_step())
-            self.assertEqual(cp.remove(loser, "copy1", "1/c")[0], 200)
+            self.assertEqual(remove(loser, "copy1", "1/c")[0], 200)
             self.assertIn("Sign out", door.next_step())
             self.assertTrue(cp.check_things(self.keys, test, watch.tokens, door))
             self.fake.trips.append({**self.fake.trips[0], "client_id": "copy1"})
@@ -571,7 +706,7 @@ class Dedicated(WatchBase):
             writes = len(self.fake.rest_calls)
             for name in ("Porto", "test 3c5 porto", "TEST 3C5 Porto 2", "", None):
                 self.assertEqual(cp.put(one, {**good, "name": name})[0], 403, name)
-            self.assertEqual(cp.remove(one, "other", "1/")[0], 403)
+            self.assertEqual(remove(one, "other", "1/")[0], 403)
             for place in ("porto", "kyoto2"):
                 for method in ("put", "delete"):
                     self.assertEqual(getattr(one, method)(f"/api/my/favorites/{place}", json={}, headers=cp.SAME_SITE).status_code, 403)
@@ -840,6 +975,16 @@ class State(unittest.TestCase):
         for word in ("insert", "update", "delete", "create", "alter", "drop", "grant", "truncate", "set", "call", "do", "into", "email"):
             self.assertIsNone(re.search(rf"\b{word}\b", code), word)
 
+    def test_the_stress_query_only_reads(self):
+        import re
+        query = cp.stress_query()
+        code = re.sub(r"'(?:[^']|'')*'", "''", "\n".join(query.splitlines()[1:])).lower()
+        self.assertTrue(code.startswith("select "))
+        self.assertNotIn(";", query)
+        self.assertEqual(code.count("("), code.count(")"))
+        for word in ("insert", "update", "delete", "create", "alter", "drop", "grant", "truncate", "set", "call", "do", "into", "nextval", "setval", "encrypted_password"):
+            self.assertIsNone(re.search(rf"\b{word}\b", code), word)
+
     def test_expected_changes(self):
         ok, text = quietly(cp.compare, self.state(), self.state(accounts="2", trips="1"), expected={"accounts": "2", "trips": "1"})
         self.assertTrue(ok, text)
@@ -887,7 +1032,8 @@ class RealWindow(unittest.TestCase):
         self.assertIn("received, 19 characters", screen)
         self.assertIn("received, 11 characters", screen)
         self.assertIn("19 of 19 passed", screen)
-        self.assertIn("26 of 26 passed", screen)
+        self.assertIn("saves tried 500, accepted 25, conflicts 475, unexpected 0; rounds completed 25 of 25", screen)
+        self.assertIn("keeping people apart: 49 of 49 passed", screen)
         self.assertIn("The keys are forgotten.", screen)
         self.assertEqual(seen["exit"], 0)
         # (the practice keys are shown once, in the greeting; typing them adds nothing)

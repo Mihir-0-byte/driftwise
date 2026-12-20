@@ -4,9 +4,10 @@
 #
 #   menu      asks for the keys once (hidden), then offers the jobs below
 #   connect   is it the right project, and do the keys do what they should? READS ONLY
-#   stress    makes three throwaway accounts, saves many things at the same moment,
-#             tries to reach one person's data as another, then deletes the accounts
+#   stress    makes three throwaway accounts, saves one trip 20 times at the same moment
+#             in 25 rounds, tries to reach one person's data as another. DELETES NOTHING
 #   sql       prints the read-only query that describes the database
+#   stress-owners   prints the read-only query about the three accounts and everyone else
 #   compare   compares two answers to that query, saved in files
 #
 # Keys: typed with hidden input, kept only in this program's memory, never printed
@@ -15,6 +16,7 @@
 # any other address (see Guard).
 
 import argparse
+import collections
 import concurrent.futures
 import contextlib
 import getpass
@@ -43,8 +45,9 @@ REAL_PROJECT_UNLOCKED = True        # approval B, 20 December 2026: the read-onl
 REAL_SIGN_IN_UNLOCKED = False       # the approved tests were done on 20 December 2026; locked again
 REAL_TRIPS_UNLOCKED = False         # the approved trips test was done on 20 December 2026; locked again
 REAL_PROFILE_UNLOCKED = False       # changing a name or home currency
-REAL_STRESS_UNLOCKED = False        # approval D: the three throwaway accounts
-REAL_DELETING_UNLOCKED = False      # approval E: deleting an account
+REAL_STRESS_UNLOCKED = False        # approval D, done once on 20 December 2026; locked again (see Scope for all it may send)
+REAL_CREATING_UNLOCKED = False      # approval D, done once on 20 December 2026; locked again. Never allows deleting
+REAL_DELETING_UNLOCKED = False      # approval E: deleting accounts and rate-limit rows
 REAL_EMAILS_UNLOCKED = False        # approval F: sign-up, confirmation and password emails
 
 # The only things the trips test may touch, all in the dedicated test account
@@ -60,11 +63,14 @@ RECORD = ROOT / "backup" / "phase-3c5-record.txt"
 # Which accounts were there before any test: fingerprints of their ids, nothing else.
 # These accounts are never signed in to, changed or deleted by this program.
 PROTECTED = ROOT / "backup" / "phase-3c5-protected-accounts.json"
+# Which accounts the simultaneous-save test made, in the same way, for a later clean-up.
+STRESS_ACCOUNTS = ROOT / "backup" / "phase-3c5-stress-accounts.json"
 _record = None
 
 
-def say(text):
-    print(text)
+def say(text, show=True):
+    if show:
+        print(text)
     if _record:
         _record.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text.strip() + "\n")
         _record.flush()
@@ -92,7 +98,6 @@ PRACTICE_KEYS = {"SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test", "SUPABASE_SE
 PERSONAL = ("profiles", "trips", "favorites", "trip_ai_runs")
 SERVER_ONLY = ("reviews", "rate_events")
 ADDRESS = "driftwise-check-"            # every throwaway account starts with this
-AT_ONCE = 20
 
 
 class Stop(Exception):
@@ -168,7 +173,8 @@ class Watch:
         self.host, self.practice, self.only = urllib.parse.urlsplit(url).netloc, practice, only
         self.provoking = False      # during the simultaneous-save test, being refused is a normal answer
         self.tokens = None          # the test account's, for the checks below; in memory only
-        self.writes, self.paused, self.lock = 0, False, threading.Lock()
+        self.scope, self.quiet = None, False        # (see testing)
+        self.writes, self.paused, self.lock, self.tally = 0, False, threading.Lock(), collections.Counter()
 
     def __enter__(self):
         self.real = urllib.request.OpenerDirector.open
@@ -186,16 +192,33 @@ class Watch:
     def __exit__(self, *_):
         urllib.request.OpenerDirector.open = self.real
 
+    @contextlib.contextmanager
+    def testing(self, scope):
+        """For the simultaneous-save test: only what `scope` allows, instead of the other locks."""
+        if not self.practice and not (REAL_STRESS_UNLOCKED and REAL_CREATING_UNLOCKED):
+            raise Stop("The simultaneous-save test is locked. Nothing was sent.")
+        self.scope = scope
+        try:
+            yield scope
+        finally:
+            self.scope = None
+
     def change(self, opener, request, parts, *a, **k):
         method, database = request.get_method(), parts.path.startswith("/rest/v1/")
         name = re.sub(r"[^a-z_]", "", parts.path.removeprefix("/rest/v1/" if database else "/auth/v1/").split("/")[0])
         grant = urllib.parse.parse_qs(parts.query).get("grant_type", [""])[0] if name == "token" else ""
         what = f"{'DATABASE' if database else 'SIGN-IN '} {method} {name}{' ' + re.sub(r'[^a-z_]', '', grant) if grant else ''}"
-        not_yet = ((name == "admin" and not REAL_DELETING_UNLOCKED) or (name in ("signup", "recover", "verify", "resend", "otp", "magiclink") and not REAL_EMAILS_UNLOCKED)
+        not_yet = ((name == "admin" and not (REAL_CREATING_UNLOCKED if method == "POST" else REAL_DELETING_UNLOCKED)) or (name in ("signup", "recover", "verify", "resend", "otp", "magiclink") and not REAL_EMAILS_UNLOCKED)
                    or (name == "user" and not REAL_EMAILS_UNLOCKED) or (name == "token" and not REAL_SIGN_IN_UNLOCKED)
                    or (name in ("trips", "favorites") and not REAL_TRIPS_UNLOCKED) or (name == "profiles" and not REAL_PROFILE_UNLOCKED)
                    or (database and method == "DELETE" and name == "rate_events" and not REAL_DELETING_UNLOCKED))
-        if not_yet and not self.practice:
+        if self.scope:
+            reason = self.scope.why_not(request, parts, method, name, grant)
+            if reason:
+                self.scope.refused.append(what)
+                say(f"  REFUSED  {what}, {reason}")
+                raise urllib.error.URLError("not part of this test")
+        elif not_yet and not self.practice:
             say(f"  NOT ALLOWED YET  {what}")
             raise urllib.error.URLError("not approved yet")
         if database and self.paused:
@@ -231,15 +254,19 @@ class Watch:
             with contextlib.suppress(OSError):
                 self.change(opener, end, urllib.parse.urlsplit(end.full_url), *a, **k)
             raise urllib.error.HTTPError(request.full_url, 403, "refused", {}, io.BytesIO(b'{"error_code": "not_the_test_account"}'))
+        if self.scope:
+            self.scope.tokens.add(answer.get("access_token"))
+            return
         self.tokens = {**answer, "got": time.time()}
 
     def note(self, what, database, status, rows):
         with self.lock:
             self.writes += 1
+            self.tally[" ".join(what.split()[1:3]), status, rows] += 1
             # (409 = "it's there already": a normal answer to adding something twice)
             failed = database and not (200 <= status < 300 or status == 409 or (self.provoking and 400 <= status < 500))
             self.paused = self.paused or failed
-            say(f"  WRITE {self.writes}  {what}  answer {status or 'none'}" + (f", {rows} row{'' if rows == 1 else 's'}" if rows is not None else ""))
+            say(f"  WRITE {self.writes}  {what}  answer {status or 'none'}" + (f", {rows} row{'' if rows == 1 else 's'}" if rows is not None else ""), show=not self.quiet or failed)
             if failed:
                 say("  STOPPED: a database write failed. No more writes will be sent. Report this before going on.")
 
@@ -596,8 +623,51 @@ def connect(keys):
 
 
 # ---------------------------------------------------------------------------
-# 4. MANY SAVES AT THE SAME MOMENT, AND KEEPING PEOPLE APART
+# 4. MANY SAVES AT THE SAME MOMENT, AND KEEPING PEOPLE APART (approval D)
 # ---------------------------------------------------------------------------
+# Three throwaway accounts with one trip each. The first one's trip is saved by 20
+# devices at the same moment, 25 times. It stops at the first unexpected result, and
+# deletes nothing: the accounts stay until a clean-up is approved (approval E).
+
+ROUNDS, AT_ONCE = 25, 20
+CHECK_TRIP = "driftwise-check-trip"
+SAME_SITE = {"Origin": "http://localhost"}
+
+
+class Halt(Stop):
+    """A check failed (and was noted): go no further."""
+
+
+class Scope:
+    """Everything the simultaneous-save test may send that could change something, and how
+    often. All else is refused before it is sent, in practice too: above all, every DELETE."""
+
+    MOST = {"POST admin": 3, "POST token": 3, "POST rate_events": 3, "POST trips": 3 + 6, "PATCH trips": ROUNDS * AT_ONCE + 6, "PATCH profiles": 6}
+
+    def __init__(self):
+        self.sent, self.refused, self.lock = collections.Counter(), [], threading.Lock()
+        self.emails, self.tokens = set(), set()     # the three accounts', in memory only
+
+    def why_not(self, request, parts, method, name, grant):
+        """None if it may be sent (and then it's counted), or a short reason."""
+        what = f"{method} {name}"
+        if what not in self.MOST:
+            return "not part of this test"
+        body = json.loads(request.data or b"{}")
+        if name == "admin":
+            if parts.path != "/auth/v1/admin/users" or not re.fullmatch(ADDRESS + r"[0-9a-f]{12}@example\.com", body.get("email", "")):
+                return "not a throwaway account"
+            self.emails.add(body["email"])
+        elif name == "token" and (grant != "password" or body.get("email") not in self.emails):
+            return "not one of the three accounts"
+        elif name in ("trips", "profiles") and (request.get_header("Authorization") or "").removeprefix("Bearer ") not in self.tokens:
+            return "not one of the three accounts"
+        with self.lock:
+            if self.sent[what] >= self.MOST[what]:
+                return "more than was approved"
+            self.sent[what] += 1
+        return None
+
 
 def make_trip(trip_id, title, **more):
     return {"id": trip_id, "name": "Check", "destination": "Porto", "country": "Portugal", "startDate": "2027-03-01", "endDate": "2027-03-02",
@@ -617,6 +687,9 @@ class Person:
             raise Stop(f"A test account couldn't be made ({why(status, found)}).")
         self.id = found["id"]
         stress.people.append(self)
+        # for a later clean-up: which accounts these were (fingerprints of their ids only)
+        STRESS_ACCOUNTS.write_text(json.dumps({"what": "SHA-256 of the ids of the accounts made by the simultaneous-save test",
+                                               "accounts": [mark(p.id) for p in stress.people]}), encoding="utf-8")
 
     def browser(self):
         """A browser that's signed in as this person (the first one signs in, the others copy its cookie)."""
@@ -628,29 +701,20 @@ class Person:
                 raise Stop(f"A test account couldn't sign in (answer {r.status_code}).")
             self.hello = r.get_json()["person"]
             self.cookie = client.get_cookie("driftwise_auth").value
+            with self.stress.server.app.app_context():
+                self.token = self.stress.server.auth._signer("auth").loads(self.cookie)["a"]
         else:
             client.set_cookie("driftwise_auth", self.cookie, domain="localhost")
         return client
 
-    def token(self):
-        with self.stress.server.app.app_context():
-            return self.stress.server.auth._signer("auth").loads(self.cookie)["a"]
-
-    def trips(self):
-        answer = self.browser().get("/api/my/trips").get_json()
-        return {t["id"]: t for t in answer["trips"]}, answer["versions"]
-
-
-SAME_SITE = {"Origin": "http://localhost"}
+    def rows(self):
+        """Every trip this person can see, asked from the database directly."""
+        status, found = ask(self.stress.keys, "GET", "/rest/v1/trips?select=client_id,user_id,version,name,data,updated_at", token=self.token)
+        return found if status == 200 and isinstance(found, list) else None
 
 
 def put(client, trip, base="new"):
     r = client.put(f"/api/my/trips/{trip['id']}", json=trip, headers={**SAME_SITE, "X-Trip-Version": base})
-    return r.status_code, r.get_json()
-
-
-def remove(client, trip_id, base):
-    r = client.delete(f"/api/my/trips/{trip_id}", json={}, headers={**SAME_SITE, "X-Trip-Version": base})
     return r.status_code, r.get_json()
 
 
@@ -670,161 +734,170 @@ def tally(codes):
 
 
 class Stress:
-    def __init__(self, keys, server, rounds):
-        self.keys, self.server, self.rounds = keys, server, rounds
+    def __init__(self, keys, server, watch):
+        self.keys, self.server, self.watch = keys, server, watch
         self.people, self.visitor = [], f"check-{secrets.token_hex(4)}"     # (its own rate limits, not yours)
-        self.report = Report()
+        self.report, self.codes, self.rounds_done = Report(), [], 0
+
+    def must(self, name, ok, detail=""):
+        """A check that has to pass: otherwise nothing more is done."""
+        if not self.report.check(name, ok, detail):
+            raise Halt(name)
 
     def run(self):
-        print(f"Making three throwaway accounts ({ADDRESS}...@example.com; no email is sent)")
+        say(f"Three throwaway accounts ({ADDRESS}...@example.com; no email is sent), then {ROUNDS} rounds of {AT_ONCE} saves at once")
         try:
-            self.a, self.b, self.c = (Person(self, n) for n in ("Check A", "Check B", "Check C"))
-            for job in (self.profile, self.same_trip, self.new_trip, self.save_and_delete, self.made_again, self.hearts,
-                        self.keeping_apart, self.expired, self.limit):
-                job()
+            with self.watch.testing(Scope()) as self.scope:
+                self.who_is_there()
+                self.three_accounts()
+                self.keeping_apart("Before")
+                self.same_trip()
+                self.keeping_apart("After")
+                self.at_the_end()
+        except Halt:
+            pass
         except Stop as e:
             self.report.check(str(e), False)
-        except Exception as e:  # (an unexpected mistake must still lead to the clean-up)
+        except Exception as e:  # (never its details: they could hold something private)
             self.report.check(f"Unexpected problem: {type(e).__name__}", False)
         finally:
-            self.clean_up()
+            self.summary()
         return self.report.finish("Simultaneous saves and keeping people apart")
 
-    def profile(self):
-        self.browsers = [self.a.browser() for _ in range(AT_ONCE)]
-        self.report.check("A new account gets its profile by itself", self.a.hello["name"] == "Check A" and self.a.hello["currency"] == "USD")
+    # ---- the accounts that were there before
+    def who_is_there(self):
+        """Exactly two: the one from before all testing, and the earlier Google test account."""
+        now = accounts(self.keys)
+        old = set(json.loads(PROTECTED.read_text(encoding="utf-8"))["accounts"]) if PROTECTED.exists() else set()
+        rest = [u for u in now if mark(u["id"]) not in old]
+        self.must("Only the two expected accounts are there", len(old) == 1 and len(now) == 2 and len(rest) == 1
+                  and (rest[0].get("app_metadata") or {}).get("providers") == ["google"] and not str(rest[0].get("email")).startswith(ADDRESS), f"{len(now)} found")
+        self.before = {u["id"]: mark(json.dumps(u, sort_keys=True)) for u in now}
 
+    def others_problem(self):
+        now = {u["id"]: mark(json.dumps(u, sort_keys=True)) for u in accounts(self.keys)}
+        if set(now) != set(self.before) | {p.id for p in self.people}:
+            return f"unexpected accounts: {len(now)} in total"
+        return "" if all(now[i] == m for i, m in self.before.items()) else "an account from before this test changed"
+
+    # ---- the three new ones
+    def three_accounts(self):
+        for name in ("Check A", "Check B", "Check C"):
+            person = Person(self, name)
+            person.browser()
+            self.must(f"{name} is made, signs in, and gets its own profile", person.hello["id"] == person.id and person.hello["name"] == name)
+        self.a, self.b, self.c = self.people
+        self.kept = {}                      # what B's and C's trips looked like at the start
+        for person in self.people:
+            trip = make_trip(CHECK_TRIP, f"{person.name}, start")       # (the same trip id in every account, on purpose)
+            status, answer = put(person.browser(), trip)
+            self.must(f"{person.name} has one trip, version 1", status == 200 and answer.get("version") == 1, f"answer {status}")
+            self.kept[person.id] = person.rows()
+            if person is self.a:
+                self.version, self.trip = 1, trip
+        self.must("Everything is as it should be at the start", not self.problem(), self.problem())
+
+    def problem(self):
+        """Is every account's data exactly what it should be now? "" or what's wrong. Reads only."""
+        mine = self.a.rows()
+        if mine is None or len(mine) != 1 or (mine[0]["user_id"], mine[0]["client_id"]) != (self.a.id, CHECK_TRIP):
+            return "A doesn't see exactly its own trip"
+        if mine[0]["version"] != self.version:
+            return f"A's trip is version {mine[0]['version']}, not {self.version}"
+        if mine[0]["data"] != self.trip:
+            return "A's trip isn't the save that was accepted"
+        for person in (self.b, self.c):
+            rows = person.rows()
+            if rows is None or len(rows) != 1 or rows[0]["user_id"] != person.id or rows != self.kept[person.id]:
+                return f"{person.name}'s trip changed, or it sees someone else's"
+        return self.others_problem()
+
+    # ---- 20 saves at once, 25 times
     def same_trip(self):
-        trip = make_trip("same", "start")
-        version, save_id = put(self.browsers[0], trip)[1]["version"], trip["saveId"]
-        bad = ""
-        for i in range(self.rounds):
-            mine = [make_trip("same", f"round {i}, device {d}") for d in range(AT_ONCE)]
-            answers = together([lambda c=c, t=t: put(c, t, f"{version}/{save_id}") for c, t in zip(self.browsers, mine)])
-            codes = [a[0] for a in answers]
-            now, versions = self.a.trips()
-            if sorted(codes) != [200] + [409] * (AT_ONCE - 1) or versions["same"] != version + 1:
-                bad = f"round {i + 1}: {tally(codes)}, version {version} to {versions.get('same')}"
-                break
-            winner = mine[codes.index(200)]
-            if now["same"] != winner or any(a[1].get("trip") != winner for a in answers if a[0] == 409):
-                bad = f"round {i + 1}: the kept copy isn't the one that was accepted"
-                break
-            version, save_id = version + 1, winner["saveId"]
-        self.report.check(f"The same trip, {AT_ONCE} saves at once, {self.rounds} rounds: exactly one is kept each time", not bad, bad)
+        devices = [self.a.browser() for _ in range(AT_ONCE)]
+        before = self.watch.tally.copy()
 
-    def new_trip(self):
-        answers = together([lambda c=c, d=d: put(c, make_trip("new", f"device {d}")) for d, c in enumerate(self.browsers)])
-        codes = [a[0] for a in answers]
-        self.report.check(f"The same new trip sent {AT_ONCE} times at once becomes one trip", sorted(codes) == [200] + [409] * (AT_ONCE - 1) and self.a.trips()[1]["new"] == 1, tally(codes))
-        again = make_trip("twice", "same save")
-        answers = together([lambda c=c: put(c, again) for c in self.browsers])
-        self.report.check("One save that arrives many times is saved once, without a conflict", {a[0] for a in answers} == {200} and self.a.trips()[1]["twice"] == 1, tally([a[0] for a in answers]))
+        def save(client, trip, base):
+            try:
+                return put(client, trip, base)
+            except Exception:  # (counted as an unexpected answer)
+                return 0, {}
+        self.watch.quiet = True             # (500 lines: in the record, not on the screen)
+        try:
+            for i in range(1, ROUNDS + 1):
+                mine = [make_trip(CHECK_TRIP, f"round {i}, device {d}") for d in range(1, AT_ONCE + 1)]
+                base = f"{self.version}/{self.trip['saveId']}"
+                answers = together([lambda c=c, t=t: save(c, t, base) for c, t in zip(devices, mine)])
+                codes = [a[0] for a in answers]
+                self.codes += codes
+                if sorted(codes) != [200] + [409] * (AT_ONCE - 1):
+                    self.must(f"Round {i}: one save accepted, {AT_ONCE - 1} conflicts", False, tally(codes))
+                self.trip, self.version = mine[codes.index(200)], self.version + 1
+                if any((a[1] or {}).get("version") != self.version or (a[0] == 409 and a[1].get("trip") != self.trip) for a in answers):
+                    self.must(f"Round {i}: every device is told the same, true result", False, "an answer names another version or trip")
+                wrong = self.problem()
+                if wrong:
+                    self.must(f"Round {i}: the data is right afterwards", False, wrong)
+                self.rounds_done = i
+                say(f"  ROUND {i:2} of {ROUNDS}  {AT_ONCE} saves: 1 accepted, {AT_ONCE - 1} conflicts. Version {self.version}. All accounts as they should be.")
+        finally:
+            self.watch.quiet = False
+        total = ROUNDS * AT_ONCE
+        self.must(f"Exactly {total} saves were tried", len(self.codes) == total, str(len(self.codes)))
+        self.must(f"Exactly {ROUNDS} were accepted", self.codes.count(200) == ROUNDS, str(self.codes.count(200)))
+        self.must(f"Exactly {total - ROUNDS} were conflicts", self.codes.count(409) == total - ROUNDS, str(self.codes.count(409)))
+        self.must(f"The final version is exactly {ROUNDS + 1}", self.a.rows()[0]["version"] == ROUNDS + 1)
+        sent = self.watch.tally - before
+        self.must("The database's own answers say the same: one row changed for each accepted save, none for a conflict",
+                  sent == {("PATCH trips", 200, 1): ROUNDS, ("PATCH trips", 200, 0): total - ROUNDS})
 
-    def save_and_delete(self):
-        bad = ""
-        for i in range(self.rounds):
-            t = make_trip("gone", "start")
-            put(self.browsers[0], t)
-            base = f"1/{t['saveId']}"
-            saved, deleted = together([lambda: put(self.browsers[1], make_trip("gone", "edited"), base)[0], lambda: remove(self.browsers[2], "gone", base)[0]])
-            left, versions = self.a.trips()
-            fine = (saved, deleted, versions.get("gone")) in ((200, 409, 2), (410, 200, None))
-            if not fine:
-                bad = f"round {i + 1}: save {saved}, delete {deleted}, then {'kept' if 'gone' in left else 'gone'}"
-                break
-            if "gone" in left:
-                remove(self.browsers[0], "gone", f"2/{left['gone']['saveId']}")
-        self.report.check(f"Saving and deleting at once, {self.rounds} rounds: one wins, never half of each", not bad, bad)
-
-    def made_again(self):
-        old = make_trip("again", "old")
-        put(self.browsers[0], old)
-        remove(self.browsers[0], "again", f"1/{old['saveId']}")
-        put(self.browsers[0], make_trip("again", "made again"))
-        code = put(self.browsers[1], make_trip("again", "from an old phone"), f"1/{old['saveId']}")[0]
-        self.report.check("An old device can't overwrite a trip that was deleted and made again", code == 409 and self.a.trips()[0]["again"]["days"][0]["title"] == "made again", f"answer {code}")
-
-    def hearts(self):
-        codes = together([lambda c=c: c.put("/api/my/favorites/kyoto", json={}, headers=SAME_SITE).status_code for c in self.browsers])
-        kept = self.browsers[0].get("/api/my/favorites").get_json()["favorites"]
-        self.report.check(f"The same heart given {AT_ONCE} times at once is one heart", set(codes) == {200} and kept == ["kyoto"], tally(codes))
-
-    def keeping_apart(self):
-        """Not through our server, but asking the database directly with B's own sign-in."""
-        check, b = self.report.check, self.b
-        b.browser()
-        token, hers = b.token(), f"client_id=eq.same&user_id=eq.{self.a.id}"
-        before = self.a.trips()[0]["same"]
+    # ---- not through the site, but asking the database directly with someone's own sign-in
+    def keeping_apart(self, when):
+        """Each account tries to reach the next one's things. (Nobody tries to delete: if that
+        worked, it would delete something.)"""
+        pairs = ((self.b, self.a), (self.a, self.c), (self.c, self.b))
         for table, column in (("trips", "user_id"), ("profiles", "id"), ("favorites", "user_id"), ("trip_ai_runs", "user_id")):
-            status, rows = ask(self.keys, "GET", f"/rest/v1/{table}?select={column}", token=token)
-            check(f"B can't see anyone else's {table}", status == 200 and isinstance(rows, list) and all(r[column] == b.id for r in rows), why(status, rows))
-        status, rows = ask(self.keys, "PATCH", f"/rest/v1/trips?{hers}&select=version", token=token, body={"name": "changed by B"})
-        check("B can't change A's trip", status in (200, 204) and not rows, why(status, rows))
-        status, rows = ask(self.keys, "DELETE", f"/rest/v1/trips?{hers}&select=version", token=token)
-        check("B can't delete A's trip", status in (200, 204) and not rows, why(status, rows))
-        status, found = ask(self.keys, "POST", "/rest/v1/trips?select=version", token=token,
-                            body={"client_id": "planted", "name": "x", "data": {"id": "planted"}, "user_id": self.a.id})
-        check("B can't put a trip in A's account", no_rights(status, found), why(status, found))
-        status, found = ask(self.keys, "PATCH", f"/rest/v1/profiles?id=eq.{self.a.id}&select=id", token=token, body={"display_name": "changed by B"})
-        check("B can't rename A", status in (200, 204) and not found, why(status, found))
-        for table in SERVER_ONLY:
-            status, found = ask(self.keys, "GET", f"/rest/v1/{table}?select=*&limit=1", token=token)
-            check(f"B can't read {table}", no_rights(status, found), why(status, found))
-        own = make_trip("same", "B's own")
-        check("B can use the same trip id in B's own account", put(b.browser(), own)[0] == 200 and b.trips()[0]["same"] == own)
-        after, versions = self.a.trips()
-        check("A's data is exactly as it was", after["same"] == before and "planted" not in versions and self.a.browser().get("/api/me").get_json()["person"]["name"] == "Check A")
-
-    def expired(self):
-        """An access token that ran out, and many requests at the same moment."""
-        auth = self.server.auth
-        with self.server.app.app_context():
-            signer = auth._signer("auth")
-            self.c.browser()
-            self.c.cookie = signer.dumps({**signer.loads(self.c.cookie), "e": 1})
-        browsers = [self.c.browser() for _ in range(AT_ONCE)]
-        who = together([lambda c=c: (c.get("/api/me").get_json().get("person") or {}).get("id") for c in browsers])
-        self.report.check(f"A sign-in that ran out, {AT_ONCE} requests at once: everyone stays signed in", set(who) == {self.c.id}, f"{who.count(self.c.id)} of {AT_ONCE}")
-        auth._renewals.clear()          # like another copy of the site, which shares no memory with this one
-        again = (self.c.browser().get("/api/me").get_json().get("person") or {}).get("id")
-        self.report.check("The same from another copy of the site, seconds later", again == self.c.id)
-        self.c.cookie = browsers[0].get_cookie("driftwise_auth").value
-
-    def limit(self):
-        have = len(self.a.trips()[0])
-        with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            codes = list(pool.map(lambda i: put(self.browsers[i % AT_ONCE], make_trip(f"fill{i}", "x"))[0], range(199 - have)))
-        if set(codes) != {200}:
-            self.report.check("Filling the account up to 199 trips", False, tally(codes))
-            return
-        codes = [a[0] for a in together([lambda c=c, i=i: put(c, make_trip(f"last{i}", "x")) for i, c in enumerate(self.browsers)])]
-        self.report.check(f"With room for one more trip, {AT_ONCE} new ones at once: exactly one gets in", sorted(codes) == [200] + [422] * (AT_ONCE - 1) and len(self.a.trips()[0]) == 200, tally(codes))
-
-    def clean_up(self):
-        """Delete the throwaway accounts, and only those: each was made by this run and has our address."""
-        print("Deleting the throwaway accounts")
-        left = list(self.people)
-        if len(left) == 3 and hasattr(left[0], "cookie"):
-            # the first one through the site itself, as a person would
-            with contextlib.suppress(Exception):
-                r = left[0].browser().post("/api/me/delete", json={"password": left[0].password}, headers=SAME_SITE)
-                self.report.check("An account can be deleted on the site, with its password", r.status_code == 200, f"answer {r.status_code}")
-        for person in left:
-            gone = False
-            for wait in (0, 2, 5):
-                time.sleep(wait if not gone else 0)
-                with contextlib.suppress(Stop):
-                    status, _ = ask(self.keys, "DELETE", f"/auth/v1/admin/users/{person.id}", "secret", body={"should_soft_delete": False})
-                    status, _ = ask(self.keys, "GET", f"/auth/v1/admin/users/{person.id}", "secret")
-                    gone = status == 404
-                if gone:
+            bad = ""
+            for me, other in pairs:
+                status, rows = ask(self.keys, "GET", f"/rest/v1/{table}?select={column}", token=me.token)
+                fine = status == 200 and isinstance(rows, list) and all(r[column] == me.id for r in rows) and len(rows) == (1 if table in ("trips", "profiles") else 0)
+                by_id = [ask(self.keys, "GET", f"/rest/v1/{table}?select={column}&{column}=eq.{i}", token=me.token) for i in (other.id, *self.before)]
+                if not fine or any(a != (200, []) for a in by_id):
+                    bad = f"{me.name}, {why(status, rows)}"
                     break
-            self.report.check(f"{person.name} and everything it had is deleted", gone, f"delete it by hand: Authentication, Users, {ADDRESS}...")
+            self.must(f"{when}: nobody sees anyone else's {table}", not bad, bad)
+        for table in SERVER_ONLY:
+            answers = [ask(self.keys, "GET", f"/rest/v1/{table}?select=*&limit=1", token=me.token) for me, _ in pairs]
+            self.must(f"{when}: nobody can read {table}", all(no_rights(*a) for a in answers))
+        for me, other in pairs:
+            status, rows = ask(self.keys, "PATCH", f"/rest/v1/trips?client_id=eq.{CHECK_TRIP}&user_id=eq.{other.id}&select=version", token=me.token, body={"name": "changed by someone else"})
+            self.must(f"{when}: {me.name} can't change {other.name}'s trip", status in (200, 204) and not rows, why(status, rows))
+            status, rows = ask(self.keys, "PATCH", f"/rest/v1/profiles?id=eq.{other.id}&select=id", token=me.token, body={"display_name": "changed by someone else"})
+            self.must(f"{when}: {me.name} can't rename {other.name}", status in (200, 204) and not rows, why(status, rows))
+            with refusals_are_normal(self.watch):
+                status, found = ask(self.keys, "POST", "/rest/v1/trips?select=version", token=me.token,
+                                    body={"client_id": "planted", "name": "x", "data": {"id": "planted"}, "user_id": other.id})
+            self.must(f"{when}: {me.name} can't put a trip in {other.name}'s account", no_rights(status, found), why(status, found))
+        names = [ask(self.keys, "GET", "/rest/v1/profiles?select=id,display_name", token=p.token) for p in self.people]
+        self.must(f"{when}: everyone still has their own name", names == [(200, [{"id": p.id, "display_name": p.name}]) for p in self.people])
+        wrong = self.problem()
+        self.must(f"{when}: every trip is exactly as it was, and so are the two accounts from before", not wrong, wrong)
+
+    def at_the_end(self):
+        shown = [p.browser().get("/api/my/trips").get_json() for p in self.people]
+        self.must("The site shows each person exactly their own trip", [s.get("trips") for s in shown] == [[self.trip]] + [[self.kept[p.id][0]["data"]] for p in (self.b, self.c)]
+                  and [s.get("versions") for s in shown] == [{CHECK_TRIP: v} for v in (ROUNDS + 1, 1, 1)])
+        self.must("Nothing outside this test was sent", not self.scope.refused and not any("DELETE" in what for what, _, _ in self.watch.tally))
+
+    def summary(self):
+        good, conflicts = self.codes.count(200), self.codes.count(409)
+        print()
+        say(f"  RESULT  saves tried {len(self.codes)}, accepted {good}, conflicts {conflicts}, unexpected {len(self.codes) - good - conflicts}; rounds completed {self.rounds_done} of {ROUNDS}")
+        say(f"  KEPT  {len(self.people)} throwaway accounts with their data. Nothing was deleted.")
 
 
-def stress(keys, server, rounds=25):
-    return Stress(keys, server, rounds).run()
+def stress(keys, server, watch):
+    return Stress(keys, server, watch).run()
 
 
 # ---------------------------------------------------------------------------
@@ -924,6 +997,27 @@ def owners_query():
     }
     body = ",\n  ".join(f"'{k}', ({v})::text" for k, v in lines.items())
     return f"-- Driftwise: who owns the test trips and favourites. Reads only: numbers, nothing personal.\nselect jsonb_build_object(\n  {body}\n)::text as owners"
+
+
+def stress_query():
+    """After the simultaneous-save test: the three accounts' own things in numbers, and one
+    fingerprint of everything that belongs to anyone else (the same before and after)."""
+    made = f"(select id from auth.users where email like '{ADDRESS}%@example.com')"
+    theirs = lambda table, column: f"(select count(*)::text || ' / ' || coalesce(left(md5(string_agg(t::text, '|' order by t::text)), 12), 'none') from public.{table} t where t.{column} not in {made})"
+    lines = {
+        "check_accounts": f"(select count(*)::text from {made} m)",
+        "check_profiles": f"(select count(*)::text from public.profiles where id in {made} and display_name in ('Check A', 'Check B', 'Check C'))",
+        "check_trips": f"(select count(*)::text from public.trips where user_id in {made})",
+        "check_trip_owners": f"(select count(distinct user_id)::text from public.trips where user_id in {made})",
+        "check_trip_versions": f"(select coalesce(string_agg(version::text, ',' order by version), 'none') from public.trips where user_id in {made})",
+        "check_favorites": f"(select count(*)::text from public.favorites where user_id in {made})",
+        "check_trips_elsewhere": f"(select count(*)::text from public.trips where user_id not in {made} and client_id in ('{CHECK_TRIP}', 'planted'))",
+        "trips_changed_by_someone_else": "(select count(*)::text from public.trips where client_id = 'planted' or name = 'changed by someone else')",
+        "other_accounts": f"(select count(*)::text || ' / ' || left(md5(string_agg(concat_ws(',', id, created_at, updated_at, last_sign_in_at), '|' order by id)), 12) from auth.users where id not in {made})",
+        "other_profiles": theirs("profiles", "id"), "other_trips": theirs("trips", "user_id"), "other_favorites": theirs("favorites", "user_id"),
+    }
+    body = ",\n  ".join(f"'{k}', {v}" for k, v in lines.items())
+    return f"-- Driftwise: the three throwaway accounts, and everyone else. Reads only: numbers and fingerprints.\nselect jsonb_build_object(\n  {body}\n)::text as owners"
 
 
 def compare(before, after, title="Before and after", expected=None):
@@ -1225,7 +1319,7 @@ def practice_service():
 
 @contextlib.contextmanager
 def refusals_are_normal(watch):
-    """While the simultaneous-save test runs: it provokes refusals on purpose."""
+    """While one account tries to reach another's things: being refused is the right answer."""
     watch.provoking = True
     try:
         yield
@@ -1239,7 +1333,7 @@ def need_real_unlocked():
 
 
 def menu(practice, port):
-    global PROTECTED
+    global PROTECTED, STRESS_ACCOUNTS
     service = practice_service() if practice else contextlib.nullcontext((None, None, None))
     with service as (fake, tb, folder), keeping_record(practice):
         keys = ask_for_keys(practice, fake and fake.url)
@@ -1247,14 +1341,14 @@ def menu(practice, port):
         host = urllib.parse.urlsplit(keys["SUPABASE_URL"]).hostname
         web = None
         if practice:
-            PROTECTED = pathlib.Path(folder, "protected.json")      # (deleted with the practice folder)
-            fake.add_user("existing@example.test", name="Someone Else")       # (an account that was there before)
+            PROTECTED, STRESS_ACCOUNTS = pathlib.Path(folder, "protected.json"), pathlib.Path(folder, "stress.json")     # (deleted with the practice folder)
+            existing = fake.add_user("existing@example.test", name="Someone Else")       # (an account that was there before)
         with settings_in_memory(keys), Watch(keys["SUPABASE_URL"], practice) as watch:
             server = door = None
             def lock(unlocked, until): return "" if practice or unlocked else f"   [locked until {until}]"
             while True:
                 print(f"\n  1  Check the project and the keys (reads only)\n  2  Start the site on http://localhost:{port}, for the test account only{lock(REAL_SIGN_IN_UNLOCKED, 'approved')}\n"
-                      f"  3  Simultaneous saves, with three throwaway accounts{lock(REAL_STRESS_UNLOCKED, 'approval D')}\n  4  Stop and forget the keys\n"
+                      f"  3  Simultaneous saves, with three throwaway accounts{lock(REAL_STRESS_UNLOCKED and REAL_CREATING_UNLOCKED, 'approval D')}\n  4  Stop and forget the keys\n"
                       f"  5  After signing in: check the test account (reads only)\n  6  After signing out: check that it worked\n"
                       f"  7  Delete the test account{lock(REAL_DELETING_UNLOCKED, 'approval E')}\n"
                       f"  8  Hold the next save from each browser, and let both go at once{lock(REAL_TRIPS_UNLOCKED, 'approved')}\n"
@@ -1300,18 +1394,21 @@ def menu(practice, port):
                         door = Door(server, watch)
                     web = start_site(server, port)
                     print(f"  Use a new InPrivate or Incognito window, so no other Google account is signed in.\n  Open http://localhost:{port} (not 127.0.0.1). It stops when this window is closed.")
-                elif choice == "3" and not practice and not REAL_STRESS_UNLOCKED:
+                elif choice == "3" and not practice and not (REAL_STRESS_UNLOCKED and REAL_CREATING_UNLOCKED):
                     print("  Locked until approval D. Nothing was done.")
                 elif choice == "3":
                     if web:
                         print("  Stop first (4), then start again and choose 3 before starting the site.")
                         continue
-                    if input('This makes and deletes three test accounts. Type "create test accounts" to go on: ').strip() != "create test accounts":
+                    if input('This makes three test accounts, which stay afterwards. Type "create test accounts" to go on: ').strip() != "create test accounts":
                         print("  Nothing was done.")
                         continue
                     server = server or load_site((tb, keys, folder) if practice else None)
-                    with Guard(host, "localhost"), refusals_are_normal(watch):
-                        stress(keys, server, 3 if practice else 25)
+                    if practice:        # (the earlier Google test account, as in the real project)
+                        fake.add_user("earlier-test@example.test", provider="google", name="Earlier Test")
+                        PROTECTED.write_text(json.dumps({"accounts": [mark(existing["id"])]}), encoding="utf-8")
+                    with Guard(host, "localhost"):
+                        stress(keys, server, watch)
                 elif choice == "4":
                     break
         if web:
@@ -1322,7 +1419,7 @@ def menu(practice, port):
 
 def main(args=None):
     parser = argparse.ArgumentParser(description="Checks Driftwise against the test project. Keys are never options: they're asked for, hidden.")
-    parser.add_argument("job", choices=["menu", "sql", "owners", "compare"])
+    parser.add_argument("job", choices=["menu", "sql", "owners", "stress-owners", "compare"])
     parser.add_argument("files", nargs="*", help="compare: BEFORE AFTER, or just one file to compare with what was measured on 19 December 2026")
     parser.add_argument("--practice", action="store_true", help="use a made-up Supabase on this computer")
     parser.add_argument("--port", type=int, default=5000)
@@ -1333,6 +1430,8 @@ def main(args=None):
             print(state_query())
         elif o.job == "owners":
             print(owners_query())
+        elif o.job == "stress-owners":
+            print(stress_query())
         elif o.job == "compare":
             if len(o.files) not in (1, 2):
                 raise Stop("Give one or two files.")
