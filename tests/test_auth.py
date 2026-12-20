@@ -8,6 +8,7 @@
 import base64
 import concurrent.futures
 import contextlib
+import datetime
 import hashlib
 import io
 import json
@@ -33,6 +34,10 @@ PASSWORD = "longpassword1"
 
 def b64(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def now_text():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
 
 
 class FakeAuth:
@@ -66,6 +71,7 @@ class FakeAuth:
                 if path.endswith("/token") and query.get("grant_type") == "refresh_token":
                     time.sleep(fake.refresh_delay)
                 with fake.lock:
+                    fake.prefer = self.headers.get("Prefer") or ""
                     status, answer = fake.answer(self.command, path, query, body, token, self.headers.get("apikey"))
                     lost = next((x for x in fake.lose if x[0] == self.command and x[1] in path), None)
                     if lost:
@@ -98,7 +104,7 @@ class FakeAuth:
     def add_user(self, email, password=PASSWORD, provider="email", confirmed=True, name="Asha"):
         user = {"id": str(uuid.uuid4()), "email": email, "password": password if provider == "email" else None,
                 "email_confirmed_at": "2026-12-01T00:00:00Z" if confirmed else None,
-                "created_at": "2026-12-20T00:00:00Z", "last_sign_in_at": None, "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
+                "created_at": now_text(), "last_sign_in_at": None, "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
         self.users[user["id"]] = user
         self.profiles[user["id"]] = {"id": user["id"], "display_name": name, "home_currency": "USD"}      # (the database trigger does this)
         return user
@@ -110,6 +116,41 @@ class FakeAuth:
         code = str(uuid.uuid4())
         self.codes[code] = (user["id"], q["code_challenge"])
         return urllib.parse.urlsplit(q["redirect_to"] + "&code=" + code)
+
+    def inventory(self):
+        """What inventory_query in tools/check_preview.py answers."""
+        made = [u for u in self.users.values() if u["email"].startswith("driftwise-check-")]
+        ids = {u["id"] for u in made}
+        return {"accounts": [{"id": u["id"], "name": self.profiles[u["id"]]["display_name"], "email": u["email"], "created": u["created_at"], "providers": u["app_metadata"]["providers"]} for u in made],
+                "trips": [{"row": self.row_id(t), "user": t["user_id"], "client_id": t["client_id"], "name": t["name"], "version": t["version"]} for t in self.trips if t["user_id"] in ids],
+                "favorites": sum(f[0] in ids for f in self.favorites), "ai_runs": 0, "identities": len(made), "sessions": sum(s["user"] in ids for s in self.sessions.values()),
+                "refresh_tokens": len(made), "one_time_tokens": 0, "mfa_factors": 0, "files": 0, "rate_events": [dict(r) for r in self.rate], "other_accounts": len(self.users) - len(made),
+                "linked_tables": ["auth.identities c", "auth.sessions c", "favorites c", "profiles c", "trip_ai_runs c", "trips c"], **self._fingerprints(made, ids)}
+
+    def _fingerprints(self, made, ids):
+        printed = lambda what: hashlib.md5(json.dumps(what, sort_keys=True, default=str).encode()).hexdigest()
+        when = lambda t: datetime.datetime.fromtimestamp(t["updated_at"], datetime.timezone.utc).isoformat()
+        mine, rest = [t for t in self.trips if t["user_id"] in ids], [t for t in self.trips if t["user_id"] not in ids]
+        others = [u for u in self.users.values() if u["id"] not in ids]
+        number = lambda what: f"{len(what)} / {printed(what)[:12]}"
+        wanted = {"id": "driftwise-check-trip", "name": "Check", "destination": "Porto", "country": "Portugal", "startDate": "2027-03-01", "endDate": "2027-03-02", "travellers": 2, "budget": 100, "currency": "EUR", "updatedAt": "2026-12-20T00:00:00Z"}
+        as_made = lambda d: {k: v for k, v in d.items() if k not in ("days", "saveId")} == wanted and [{**x, "title": ""} for x in d["days"]] == [{"id": "d1", "title": "", "notes": "", "activities": []}]
+        hearts = sum(f[0] in ids for f in self.favorites)
+        none = ("public.trip_ai_runs", "public.reviews", "public.rate_events", "auth.one_time_tokens", "auth.mfa_factors", "auth.mfa_recovery_code_sets", "auth.oauth_authorizations", "auth.oauth_consents", "auth.scim_users",
+                "auth.webauthn_challenges", "auth.webauthn_credentials", "auth.flow_state", "auth.audit_log_entries", "storage.objects", "storage.s3_multipart_uploads", "storage.s3_multipart_uploads_parts")
+        return {"approval_d": {"check_accounts": str(len(made)), "check_profiles": str(len(made)), "check_trips": str(len(mine)), "check_trip_owners": str(len({t["user_id"] for t in mine})),
+                               "check_trip_versions": ",".join(map(str, sorted(t["version"] for t in mine))), "check_favorites": str(hearts), "check_trips_elsewhere": "0", "trips_changed_by_someone_else": "0",
+                               "other_accounts": number(others), "other_profiles": number([self.profiles.get(u["id"]) for u in others]), "other_trips": number(rest), "other_favorites": number([f for f in self.favorites if f[0] not in ids])},
+                "trip_prints": [{"row": self.row_id(t), "title": t["data"]["days"][0]["title"], "created": when(t) if t["version"] == 1 else self.users[t["user_id"]]["created_at"], "updated": when(t),
+                                 "print": printed(t), "as_made": as_made(t["data"])} for t in mine],
+                "profile_prints": [{"id": u["id"], "name": self.profiles[u["id"]]["display_name"], "currency": self.profiles[u["id"]]["home_currency"], "print": printed(self.profiles[u["id"]])} for u in made],
+                "related": {"public.profiles": len(made), "public.trips": len(mine), "public.favorites": hearts, "auth.users": len(made), "auth.identities": len(made),
+                            "auth.sessions": sum(s["user"] in ids for s in self.sessions.values()), "auth.refresh_tokens": len(made), **dict.fromkeys(none, 0)},
+                "user_tables": ["auth.identities", "auth.sessions", "public.trips", "public.favorites"], "trip_links": ["trip_ai_runs c"], "checked_at": now_text()}
+
+    @staticmethod
+    def row_id(trip):
+        return str(uuid.uuid5(uuid.NAMESPACE_OID, trip["user_id"] + trip["client_id"]))
 
     def count(self, what):
         return sum(1 for c in self.calls if c[1].startswith(what))
@@ -243,16 +284,22 @@ class FakeAuth:
         if path.startswith("/rest/v1/rate_events"):
             if key != SECRET:
                 return 401, {"code": "42501", "message": "permission denied"}
+            if tb.server_key_refused(method, "rate_events", query, body, self.prefer):
+                return 403, {"code": "42501", "message": "permission denied for table rate_events"}
             if method == "POST":
-                self.rate.append({**body, "id": len(self.rate) + 1, "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())})
+                self.rate.append({**body, "id": len(self.rate) + 1, "at": now_text()})
                 return 201, None
-            if method == "DELETE" and query.get("who", "").startswith("in.("):
-                codes = query["who"][4:-1].split(",")
-                gone, self.rate = [r for r in self.rate if r["who"] in codes], [r for r in self.rate if r["who"] not in codes]
-                return 200, [{"kind": r["kind"]} for r in gone]
-            return 200, [r for r in self.rate if "eq." + r["kind"] == query.get("kind") and "eq." + r["who"] == query.get("who")][:int(query.get("limit", 1000))]
-        if path.startswith("/rest/v1/reviews") and key == SECRET and method == "GET":
-            return 200, []
+            found = [r for r in self.rate if all(query.get(c, "eq." + r[c]) == "eq." + r[c] for c in ("kind", "who"))]
+            if method == "DELETE":
+                times = re.findall('"([^"]+)"', query["at"]) if query.get("at", "").startswith("in.(") else []
+                gone = [r for r in found if r["at"] in times]
+                self.rate = [r for r in self.rate if r not in gone]
+                return 204, None            # (with this key it can only be return=minimal)
+            return 200, [{c: r[c] for c in ("kind", "who", "at")} for r in found][:int(query.get("limit", 1000))]
+        if path.startswith("/rest/v1/reviews") and key == SECRET:
+            if tb.server_key_refused(method, "reviews", query, body, self.prefer):
+                return 403, {"code": "42501", "message": "permission denied for table reviews"}
+            return (200, []) if method == "GET" else (201, None)
         if path.startswith("/rest/v1/"):
             return self.table(method, path.removeprefix("/rest/v1/"), query, body, token, key)
         path = path.removeprefix("/auth/v1/")

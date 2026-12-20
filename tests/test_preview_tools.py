@@ -95,8 +95,8 @@ def remove(client, trip_id, base):
     return r.status_code, r.get_json()
 
 
-class Stress(ToolBase):
-    """The simultaneous-save test: exactly what was approved, a stop at the first surprise, and nothing deleted."""
+class StressBase(ToolBase):
+    """Two accounts that were there before, with things of their own."""
 
     def setUp(self):
         super().setUp()
@@ -128,6 +128,10 @@ class Stress(ToolBase):
         trips = [t for t in self.fake.trips if t["user_id"] in self.people]
         profiles = {i: p for i, p in self.fake.profiles.items() if i in self.people}
         self.assertEqual(json.dumps([trips, [f for f in self.fake.favorites if f[0] in self.people], profiles]), self.theirs)
+
+
+class Stress(StressBase):
+    """The simultaneous-save test: exactly what was approved, a stop at the first surprise, and nothing deleted."""
 
     def stops(self, text, reason, saves, made=3):
         """One FAIL, the right one; exactly this many saves were tried; the accounts stay."""
@@ -162,7 +166,7 @@ class Stress(ToolBase):
         for flags in ({}, {"REAL_STRESS_UNLOCKED": True}, {"REAL_CREATING_UNLOCKED": True}, {"REAL_DELETING_UNLOCKED": True, "REAL_STRESS_UNLOCKED": True}):
             with mock.patch.multiple(cp, **flags) if flags else contextlib.nullcontext():
                 ok, text = self.run_it(practice=False)
-            self.assertIn("The simultaneous-save test is locked. Nothing was sent.", text)
+            self.assertIn("This is locked. Nothing was sent.", text)
             self.assertEqual((ok, self.fake.calls, self.fake.rest_calls), (False, [], []))
         with mock.patch.multiple(cp, REAL_STRESS_UNLOCKED=True, REAL_CREATING_UNLOCKED=True):
             ok, text = self.run_it(practice=False)
@@ -311,6 +315,364 @@ class Stress(ToolBase):
         ok, text = self.run_it()
         self.stops(text, "A test account couldn't be made", 0, made=0)
         self.assertEqual(self.fake.rest_calls, [])
+
+
+class CleaningUp(StressBase):
+    """Deletes the three accounts of that test, from an exact list, and nothing else whatever happens."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(cp, "ROUNDS", 2)
+        p.start()
+        self.addCleanup(p.stop)
+        self.fake.rate = [{"id": 1, "kind": "account-google", "who": "a" * 40, "at": "2026-12-19T20:14:28.132454+00:00"}, {"id": 2, "kind": "account-forgot", "who": "b" * 40, "at": ta.now_text()}]
+        ok, text = self.run_it()
+        self.assertTrue(ok, text)
+        self.new = [i for i in self.fake.users if i not in self.people]
+        self.list = pathlib.Path(self.tmp, "inventory.json")
+        p = mock.patch.object(cp, "INVENTORY", self.list)
+        p.start()
+        self.addCleanup(p.stop)
+        self.reference, self.preflight, self.after = (pathlib.Path(self.tmp, n) for n in ("reference.json", "preflight.json", "after.json"))
+        for name, value in (("REFERENCE", self.reference), ("PREFLIGHT", self.preflight), ("AFTER_TEST", self.after)):
+            p = mock.patch.object(cp, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        answer = self.fake.inventory()
+        for file in (self.list, self.reference, self.preflight):
+            file.write_text(json.dumps(answer))
+        self.after.write_text(json.dumps(answer["approval_d"]))
+        self.rates = [dict(r) for r in self.fake.rate[:2]]
+        self.fake.calls.clear()
+        self.sent = []
+        real = self.fake.answer
+
+        def noting(method, path, *a):
+            if method not in ("GET", "HEAD"):
+                self.sent.append((method, path.split("?")[0]))
+            return real(method, path, *a)
+        self.fake.answer = noting
+
+    def clean(self, answer=cp.CLEAN_UP_WORDS, practice=True):
+        asked = answer if callable(answer) else lambda _="": answer
+        with cp.Guard("127.0.0.1") as guard, cp.keeping_record(practice), cp.Watch(self.fake.url, practice) as self.watch, mock.patch("builtins.input", asked):
+            ok, text = quietly(cp.clean_up, self.keys, self.watch)
+        self.assertEqual(guard.refused, [])
+        return ok, text
+
+    def kept(self, left):
+        """The others are exactly as they were, and this many throwaway accounts are left."""
+        self.others_same()
+        self.assertEqual(self.fake.rate[:2], self.rates)
+        self.assertEqual([i for i in self.new if i in self.fake.users], self.new[3 - left:])
+
+    def refuses(self, reason):
+        ok, text = self.clean()
+        self.assertFalse(ok)
+        self.assertEqual(len(self.failed(text)), 1, text)
+        self.assertIn(reason, self.failed(text)[0])
+        self.assertEqual(self.sent, [], "something was sent")
+        self.assertIn("accounts deleted: 0 of 3", text)
+
+    def test_exactly_the_list(self):
+        ok, text = self.clean()
+        self.assertTrue(ok, text)
+        self.kept(0)
+        self.assertEqual(self.fake.rate, self.rates)
+        self.assertEqual((len(self.fake.users), len(self.fake.profiles), len(self.fake.trips), len(self.fake.favorites)), (2, 2, 1, 1))
+        self.assertEqual([(m, p.rsplit("/", 1)[1]) for m, p in self.sent], [("DELETE", i) for i in self.new] + [("DELETE", "rate_events")])
+        self.assertIn("It keeps: the 2 other accounts, and 2 other rate-limit rows.", text)
+        for private in ("owner@", "tester@", "fake-secret", *self.people):
+            self.assertNotIn(private, text)
+        # and a second time there is nothing it could delete
+        self.sent.clear()
+        self.refuses("Check A isn't there")
+        self.kept(0)
+
+    def test_it_stays_locked(self):
+        for flags in ({}, {"REAL_STRESS_UNLOCKED": True, "REAL_CREATING_UNLOCKED": True, "REAL_SIGN_IN_UNLOCKED": True, "REAL_TRIPS_UNLOCKED": True, "REAL_EMAILS_UNLOCKED": True, "REAL_PROFILE_UNLOCKED": True}):
+            with mock.patch.multiple(cp, **flags) if flags else contextlib.nullcontext():
+                ok, text = self.clean(practice=False)
+            self.assertIn("This is locked. Nothing was sent.", text)
+            self.assertEqual((ok, self.sent), (False, []))
+        self.kept(3)
+        self.fake.calls.clear()
+        answers = iter(["7", "4"])
+        with mock.patch.object(cp, "ask_for_keys", return_value=dict(self.keys)), mock.patch("builtins.input", lambda _="": next(answers)):
+            _, text = quietly(cp.main, ["menu"])
+        self.assertIn("Locked until approval E. Nothing was done.", text)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_the_real_way_with_its_lock_open(self):
+        with mock.patch.object(cp, "REAL_DELETING_UNLOCKED", True):
+            ok, text = self.clean(practice=False)
+        self.assertTrue(ok, text)
+        self.kept(0)
+        noted = self.record.read_text(encoding="utf-8")
+        self.assertEqual((noted.count("SIGN-IN  DELETE admin  answer 200"), noted.count("DATABASE DELETE rate_events  answer 204")), (3, 1))
+        for private in (*self.fake.users, *self.new, "@example"):
+            self.assertNotIn(private, noted)
+
+    def test_anything_but_the_exact_words_does_nothing(self):
+        for words in ("", "yes", "y", "delete", cp.CLEAN_UP_WORDS.upper(), cp.CLEAN_UP_WORDS + "!"):
+            ok, text = self.clean(words)
+            self.assertIn("Nothing was done.", text)
+            self.assertEqual((ok, self.sent), (False, []))
+        self.kept(3)
+
+    def test_a_list_that_is_not_exactly_right_is_refused_before_anything_is_asked(self):
+        good = self.fake.inventory()
+        made = self.made.read_text()
+
+        def change(**k): return {**json.loads(json.dumps(good)), **k}
+        def person(n, **k):
+            c = change()
+            c["accounts"][n].update(k)
+            return c
+        def row(n, **k):
+            c = change()
+            c["rate_events"][n].update(k)
+            return c
+        def trip(n, **k):
+            c = change()
+            c["trips"][n].update(k)
+            return c
+        bad = [person(0, id=self.old["id"]), person(1, id=self.earlier["id"]), person(2, id=self.new[0]), person(0, id="x"), person(0, id=self.new[0] + "?"), person(0, email="owner@example.test"), person(0, name="Owner"),
+               person(0, providers=["google"]), person(0, created="2026-12-19T00:00:00+00:00"), change(accounts=good["accounts"][:2]), change(accounts=[*good["accounts"], good["accounts"][0]]), change(accounts=[]), change(accounts=good["accounts"][::-1]),
+               trip(0, version=4), trip(1, client_id="porto"), trip(1, user=self.earlier["id"]), trip(2, name="TEST 3C5 Porto"), change(trips=good["trips"][:2]), change(trips=[*good["trips"], good["trips"][0]]),
+               change(favorites=1), change(ai_runs=1), change(files=1), change(identities=4), change(other_accounts=3), change(other_accounts=1), change(linked_tables=[*good["linked_tables"], "orders c"]),
+               row(2, who="a" * 40), row(1, who=good["rate_events"][2]["who"]), row(0, who=good["rate_events"][2]["who"]), row(2, at="2026-12-19T00:00:00+00:00"), row(2, at="nonsense"), change(rate_events=good["rate_events"][:4]), {}, [], None]
+        with mock.patch.object(cp, "ask") as asked:
+            for n, b in enumerate(bad):
+                self.list.write_text(json.dumps(b))
+                with self.subTest(n):
+                    self.refuses("The clean-up list isn't right")
+            self.list.write_text("not json")
+            self.refuses("The clean-up list isn't right")
+            self.list.write_text(json.dumps(good))
+            # the fingerprints must agree too, even if the list and they were changed together
+            for ids in ([self.old["id"], *self.new[1:]], [*self.new[:2], self.old["id"]]):
+                c = change()
+                for a, i in zip(c["accounts"], ids):
+                    a["id"] = i
+                for t, i in zip(c["trips"], ids):
+                    t["user"] = i
+                self.list.write_text(json.dumps(c))
+                self.made.write_text(json.dumps({"accounts": [cp.mark(i) for i in ids]}))
+                self.refuses("an account to keep is on it")
+            self.list.write_text(json.dumps(good))
+            self.made.write_text(made)
+            for file in (self.list, self.made, cp.PROTECTED):
+                kept = file.read_text()
+                file.unlink()
+                self.refuses("is missing")
+                file.write_text(kept)
+            asked.assert_not_called()
+        self.kept(3)
+
+    def test_the_check_before_deleting_must_be_complete_right_and_recent(self):
+        """Whatever the read-only query shows that isn't as noted: not one request is sent."""
+        good = json.loads(self.preflight.read_text())
+        self.assertEqual({p for _, p in cp.verify(self.preflight, self.reference)}, {""})
+
+        def with_(path, value):
+            c = json.loads(json.dumps(good))
+            *way, last = path
+            place = c
+            for step in way:
+                place = place[step]
+            place[last] = value
+            return c
+        ago = lambda minutes: (ta.datetime.datetime.now(ta.datetime.timezone.utc) - ta.datetime.timedelta(minutes=minutes)).isoformat()
+        bad = [(with_(["trips", 0, "version"], 4), ""), (with_(["trips", 1, "user"], self.earlier["id"]), ""), (with_(["trips", 2, "row"], "x"), "Trips"), (with_(["trips"], good["trips"][:2]), ""), (with_(["trips"], None), "complete"),
+               (with_(["trip_prints", 0, "print"], "0" * 32), "since the reference"), (with_(["trip_prints", 0, "title"], "my holiday"), "Contents"), (with_(["trip_prints", 0, "title"], "round 1, device 3"), "Contents"),
+               (with_(["trip_prints", 1, "as_made"], False), "Contents"), (with_(["trip_prints", 1, "updated"], ta.now_text()), "Times"), (with_(["trip_prints", 0, "updated"], "2030-01-01T00:00:00+00:00"), "Times"),
+               (with_(["trip_prints"], good["trip_prints"][:2]), "Contents"), (with_(["profile_prints", 0, "name"], "Someone"), "Profiles"), (with_(["profile_prints", 2, "currency"], "EUR"), "Profiles"), (with_(["profile_prints", 2, "print"], "0" * 32), "since the reference"),
+               *((with_(["related", table], count + 1), "No unexpected records") for table, count in cp.RELATED.items()), (with_(["related", "public.orders"], 0), "No unexpected records"), (with_(["related"], {}), "No unexpected records"),
+               (with_(["user_tables"], [*good["user_tables"], "public.orders"]), "No other table"), (with_(["trip_links"], ["orders c", "trip_ai_runs c"]), "No other table"), (with_(["linked_tables"], [*good["linked_tables"], "auth.new c"]), "No other table"),
+               *((with_(["approval_d", key], "odd"), "right after the test") for key in good["approval_d"]), (with_(["approval_d"], {}), "right after the test"),
+               (with_(["rate_events", 0, "at"], ta.now_text()), "Rate-limit rows"), (with_(["rate_events"], good["rate_events"][1:]), "Rate-limit rows"),
+               (with_(["checked_at"], ago(31)), "recent"), (with_(["checked_at"], ago(-10)), "recent"), (with_(["checked_at"], "soon"), "recent"), (with_(["checked_at"], None), "complete"),
+               ({k: v for k, v in good.items() if k != "related"}, "complete"), ({**good, "extra": 1}, "complete"), ({}, "complete"), ([], "complete"), (None, "complete")]
+        with mock.patch.object(cp, "ask") as asked:
+            for n, (answer, reason) in enumerate(bad):
+                self.preflight.write_text(json.dumps(answer))
+                with self.subTest(n, reason=reason):
+                    self.refuses(reason)
+            self.preflight.write_text("not json")
+            self.refuses("can't be read")
+            self.preflight.write_text(json.dumps(good))
+            for file in (self.preflight, self.reference, self.after):
+                kept = file.read_text()
+                file.unlink()
+                self.refuses("is missing")
+                file.write_text(kept)
+            asked.assert_not_called()
+        self.kept(3)
+
+    def test_the_check_must_still_be_recent_after_the_question(self):
+        def answer(_=""):
+            c = json.loads(self.preflight.read_text())
+            self.preflight.write_text(json.dumps({**c, "checked_at": "2026-12-20T00:00:00+00:00"}))
+            return cp.CLEAN_UP_WORDS
+        ok, text = self.clean(answer)
+        self.assertEqual((ok, self.sent), (False, []))
+        self.assertIn("older than 30 minutes", self.failed(text)[0])
+
+    def test_a_database_that_differs_from_the_list_is_left_alone(self):
+        a, b = self.new[:2]
+        users, rate = {i: json.loads(json.dumps(u)) for i, u in self.fake.users.items()}, [dict(r) for r in self.fake.rate]
+
+        def extra(): self.fake.add_user("surprise@example.test", provider="google")
+        def extra_check(): self.fake.add_user(cp.ADDRESS + "0" * 12 + "@example.com")
+        def missing(): self.fake.users.pop(b)
+        def owner_gone(): self.fake.users.pop(self.old["id"])
+        def earlier_gone(): self.fake.users.pop(self.earlier["id"])
+        def email(): self.fake.users[a]["email"] = "real.person@example.test"
+        def name(): self.fake.users[a]["user_metadata"]["display_name"] = "Someone"
+        def google(): self.fake.users[a]["app_metadata"]["providers"] = ["email", "google"]
+        def created(): self.fake.users[a]["created_at"] = "2026-12-01T00:00:00Z"
+        def row_gone(): self.fake.rate.pop()
+        def same_code(): self.fake.rate.append({**self.fake.rate[-1], "at": ta.now_text()})
+        for change, reason in ((extra, "accounts to keep"), (extra_check, "accounts to keep"), (missing, "Check B isn't there"), (owner_gone, "accounts to keep"), (earlier_gone, "accounts to keep"),
+                               (email, "Check A isn't the account on the list"), (name, "Check A isn't"), (google, "Check A isn't"), (created, "Check A isn't"),
+                               (row_gone, "2 of the 3 listed"), (same_code, "same code")):
+            change()
+            with self.subTest(change.__name__):
+                self.refuses(reason)
+            self.fake.users, self.fake.rate = {i: json.loads(json.dumps(u)) for i, u in users.items()}, [dict(r) for r in rate]
+        for path, answer in (("admin/users", (500, {})), ("admin/users", (200, {"users": "odd"}))):
+            self.fake.force[path] = answer
+            self.refuses("The list of accounts couldn't be read")
+            self.fake.force.clear()
+        self.assertEqual(len(self.fake.users), 5)
+
+    def test_only_the_listed_requests_can_be_sent(self):
+        listed = cp.read_inventory()
+        a, b, c = (f"/auth/v1/admin/users/{i}" for i in self.new)
+        rows = "/rest/v1/rate_events?" + cp.rows_query(listed)
+        with mock.patch.object(cp, "REAL_DELETING_UNLOCKED", True), cp.Watch(self.fake.url) as watch:
+            def refused(*request):
+                with self.assertRaises(cp.Stop):
+                    quietly(cp.ask, self.keys, *request, "secret")
+            others = [("DELETE", f"/auth/v1/admin/users/{i}") for i in self.people] + [("DELETE", "/auth/v1/admin/users"), ("DELETE", "/auth/v1/admin/users/"), ("DELETE", a + "/factors/x"), ("DELETE", a + "?x=y"),
+                      ("DELETE", "/rest/v1/rate_events"), ("DELETE", "/rest/v1/rate_events?kind=eq.account-login"), ("DELETE", "/rest/v1/rate_events?at=lt.2030-01-01"), ("DELETE", rows + "&x=y"),
+                      ("DELETE", "/rest/v1/trips?client_id=eq." + cp.CHECK_TRIP), ("DELETE", "/rest/v1/profiles"), ("DELETE", "/rest/v1/favorites"), ("DELETE", "/rest/v1/reviews"),
+                      ("PUT", a), ("POST", "/auth/v1/admin/users"), ("PATCH", "/rest/v1/trips?id=eq.x"), ("POST", "/rest/v1/rate_events"), ("POST", "/auth/v1/token?grant_type=password")]
+            for request in [*(o for o in others if o != ("POST", "/rest/v1/rate_events")), ("DELETE", a), ("DELETE", rows)]:       # (counting a try is normal)
+                refused(*request)               # with the lock open, but outside the clean-up itself
+            with watch.testing(cp.CleanScope(listed)):
+                for request in [*others, ("DELETE", rows)]:
+                    refused(*request)           # (the rows come after the accounts, not before)
+                self.assertEqual(self.sent, [])
+                for path in (a, b, c):
+                    self.assertEqual(quietly(cp.ask, self.keys, "DELETE", path, "secret")[0][0], 200)
+                    refused("DELETE", path)     # each one once
+                self.assertEqual(quietly(cp.ask, self.keys, "DELETE", rows, "secret")[0][0], 204)
+                self.assertEqual(self.fake.rate, self.rates)
+                refused("DELETE", rows)
+        self.assertEqual(len(self.sent), 4)
+        self.kept(0)
+
+    def test_the_site_can_never_delete_during_a_test(self):
+        server = cp.load_site((tb, self.keys, self.tmp))
+        with mock.patch.object(cp, "REAL_DELETING_UNLOCKED", True), cp.Watch(self.fake.url) as watch:
+            cp.Door(server, watch)
+            r, _ = quietly(lambda: server.app.test_client().post("/api/me/delete", json={}, headers=cp.SAME_SITE))
+        self.assertEqual((r.status_code, self.sent), (403, []))
+
+    def failing(self, number, instead):
+        """The service, with something wrong at the n-th DELETE."""
+        before, count = self.fake.answer, []
+
+        def answer(method, path, *a):
+            if method == "DELETE":
+                count.append(1)
+                if len(count) == number:
+                    return instead(lambda: before(method, path, *a))
+            return before(method, path, *a)
+        self.fake.answer = answer
+        return count
+
+    def test_a_failure_half_way_stops_without_trying_again(self):
+        count = self.failing(2, lambda real: (500, {}))
+        ok, text = self.clean()
+        self.assertFalse(ok)
+        self.assertEqual(self.failed(text), ["FAIL  Check B is deleted  (answer 500)"])
+        self.assertIn("accounts deleted: 1 of 3. Nothing is tried again by itself.", text)
+        self.assertEqual(len(count), 2)
+        self.kept(2)
+        self.assertEqual(len(self.fake.rate), 5)
+        self.sent.clear()
+        self.refuses("Check A isn't there")             # a later run doesn't go on by itself either
+
+    def test_an_answer_that_is_not_true_is_noticed(self):
+        self.failing(1, lambda real: (200, {}))
+        ok, text = self.clean()
+        self.assertEqual(self.failed(text), ["FAIL  Check A is gone  (answer 200)"])
+        self.kept(3)
+
+    def test_too_many_rows_are_noticed(self):
+        def one_more(real):
+            self.fake.rate.pop(0)
+            return real()
+        self.failing(4, one_more)
+        ok, text = self.clean()
+        self.assertEqual(self.failed(text), ["FAIL  Exactly the three listed rate-limit rows are deleted  (other rate-limit rows have changed)"])
+
+    def test_rows_that_stay_are_noticed(self):
+        self.failing(4, lambda real: (204, None))
+        ok, text = self.clean()
+        self.assertEqual(self.failed(text), ["FAIL  Exactly the three listed rate-limit rows are deleted  (3 of the 3 listed rate-limit rows are there)"])
+
+    def test_a_refusal_is_reported_as_one(self):
+        self.failing(4, lambda real: (403, {"code": "42501"}))
+        ok, text = self.clean()
+        self.assertEqual(self.failed(text), ["FAIL  The listed rate-limit rows may be deleted, and nothing was refused  (answer 403 42501)"])
+        self.assertEqual(len(self.fake.rate), 5)
+
+    def test_rows_of_the_servers_tables_are_never_asked_back(self):
+        """The mistake of 20 December 2026: that also reads "id", so the change itself is refused."""
+        seen = []
+        real = self.fake.answer
+        self.fake.answer = lambda method, path, *a: (seen.append((method, path.split("/")[3], self.fake.prefer)), real(method, path, *a))[1]
+        self.assertTrue(self.clean()[0])
+        self.assertIn(("DELETE", "rate_events", "return=minimal"), seen)
+        self.assertFalse([s for s in seen if s[0] != "GET" and s[1] in cp.SERVER_ONLY and "representation" in s[2]])
+        # and the made-up service refuses it as the real one did, without changing anything
+        row = dict(self.fake.rate[0])
+        request = cp.urllib.request.Request(self.fake.url + "/rest/v1/rate_events?select=kind,who,at&who=eq." + row["who"], method="DELETE", headers={"apikey": "fake-secret", "Prefer": "return=representation"})
+        with self.assertRaises(cp.urllib.error.HTTPError) as e:
+            cp._opener.open(request)
+        self.assertEqual((e.exception.code, json.loads(e.exception.read())["code"]), (403, "42501"))
+        self.assertIn(row, self.fake.rate)
+
+    def test_a_change_while_waiting_for_the_answer(self):
+        def answer(_=""):
+            self.fake.users[self.new[2]]["email"] = "real.person@example.test"
+            return cp.CLEAN_UP_WORDS
+        ok, text = self.clean(answer)
+        self.assertEqual(self.failed(text), ["FAIL  Nothing changed while waiting for your answer  (Check C isn't the account on the list)"])
+        self.assertEqual(self.sent, [])
+
+    def test_an_account_to_keep_that_changes_stops_it(self):
+        def also(real):
+            self.earlier["last_sign_in_at"] = "now"
+            return real()
+        self.failing(1, also)
+        ok, text = self.clean()
+        self.assertEqual(self.failed(text), ["FAIL  The other accounts are untouched  (an account to keep has changed)"])
+        self.assertEqual(len(self.sent), 0 + len([s for s in self.sent if s[0] == "DELETE"]))
+        self.assertEqual([i in self.fake.users for i in self.new], [False, True, True])
+
+    def test_practice_from_the_menu(self):
+        answers = iter(["7", "3", "create test accounts", "7", cp.CLEAN_UP_WORDS, "4"])
+        with mock.patch.object(cp, "hidden", side_effect=list(cp.PRACTICE_KEYS.values())), mock.patch("builtins.input", lambda _="": next(answers)):
+            code, text = quietly(cp.main, ["menu", "--practice"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("is missing. Nothing was deleted.", text.split("Three throwaway accounts (")[0], "nothing to clean up yet")
+        self.assertIn("accounts deleted: 3 of 3", text)
+        self.assertIn("Clean-up: 32 of 32 passed", text)
 
 
 class Staying(ToolBase):
@@ -762,41 +1124,6 @@ class Dedicated(WatchBase):
         _, text, _ = self.watched(job)
         self.assertEqual(len(self.failed(text)), 2)
 
-    def test_clean_up_takes_only_the_test_account(self):
-        self.fake.rate = [{"kind": "account-google", "who": "someone-elses-code", "at": "2026-12-20T00:00:00+00:00"}]
-        self.fake.favorites = [(self.old["id"], "porto")]
-        before = json.dumps(self.old, sort_keys=True)
-
-        def job(test, watch):
-            self.google("tester@gmail.com")
-            cp.put(self.client, cp.make_trip("test1", "TEST"))
-            self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE)
-            with mock.patch("builtins.input", return_value="yes"):
-                self.assertFalse(cp.remove_test_account(self.keys, test, self.server))
-            self.assertEqual(len(self.fake.users), 2)
-            with mock.patch("builtins.input", return_value="delete the test account"):
-                self.assertFalse(cp.remove_test_account(self.keys, test, self.server), "still locked")
-                self.assertEqual(len(self.fake.users), 2)
-                with mock.patch.object(cp, "REAL_DELETING_UNLOCKED", True):
-                    self.assertTrue(cp.remove_test_account(self.keys, test, self.server))
-                    self.assertFalse(cp.remove_test_account(self.keys, test, self.server), "nothing left to delete")
-        # (a locked deletion answers like a project that can't be reached)
-        real = cp.remove_test_account
-
-        def locked_is_a_stop(*a):
-            try:
-                return real(*a)
-            except cp.Stop:
-                return False
-        with mock.patch.object(cp, "remove_test_account", locked_is_a_stop):
-            _, _, record = self.watched(job)
-        self.assertIn("NOT ALLOWED YET  SIGN-IN  DELETE admin", record)
-        self.assertEqual(list(self.fake.users), [self.old["id"]])
-        self.assertEqual(json.dumps(self.old, sort_keys=True), before)
-        self.assertEqual(self.fake.favorites, [(self.old["id"], "porto")])
-        self.assertEqual([r["who"] for r in self.fake.rate], ["someone-elses-code"])
-        self.assertEqual(self.fake.trips, [])
-
     def test_trips_stay_locked_on_their_own(self):
         def job(test, watch):
             self.google("tester@gmail.com")
@@ -842,14 +1169,12 @@ class Dedicated(WatchBase):
             yield "5"
             visit("/api/logout", b"{}")
             yield "6"
-            yield "7"
-            yield "delete the test account"
             yield "4"
         go = answers()
         with mock.patch.object(cp, "hidden", side_effect=list(cp.PRACTICE_KEYS.values())), mock.patch("builtins.input", lambda _="": next(go)), mock.patch.object(cp, "start_site", started):
             code, text = quietly(cp.main, ["menu", "--practice"])
         self.assertEqual(code, 0, text)
-        for line in ("Test account: 14 of 14 passed", "Signing out: 3 of 3 passed", "Clean-up: 4 of 4 passed"):
+        for line in ("Test account: 14 of 14 passed", "Signing out: 3 of 3 passed"):
             self.assertIn(line, text)
         self.assertIsNone(re.search("code=|state=", text))
 
@@ -977,7 +1302,11 @@ class State(unittest.TestCase):
 
     def test_the_stress_query_only_reads(self):
         import re
-        query = cp.stress_query()
+        for query in (cp.stress_query(), cp.inventory_query()):
+            self.only_reads(query)
+
+    def only_reads(self, query):
+        import re
         code = re.sub(r"'(?:[^']|'')*'", "''", "\n".join(query.splitlines()[1:])).lower()
         self.assertTrue(code.startswith("select "))
         self.assertNotIn(";", query)

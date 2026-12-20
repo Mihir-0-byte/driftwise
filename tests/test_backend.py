@@ -46,11 +46,30 @@ ORIGIN = {"Origin": "http://localhost"}
 # and rate_events
 # ---------------------------------------------------------------------------
 
-class FakeSupabase:
-    # What the server's key may write and read, as in supabase/migrations/0006
-    MAY_INSERT = {"reviews": {"name", "rating", "text", "place"}, "rate_events": {"kind", "who"}}
-    MAY_SELECT = {"reviews": {"name", "rating", "text", "place", "approved", "created_at"}, "rate_events": {"kind", "who", "at"}}
+# What the server's key may write and read, as in supabase/migrations/0006
+MAY_INSERT = {"reviews": {"name", "rating", "text", "place"}, "rate_events": {"kind", "who"}}
+MAY_SELECT = {"reviews": {"name", "rating", "text", "place", "approved", "created_at"}, "rate_events": {"kind", "who", "at"}}
 
+
+def server_key_refused(method, table, params, body, prefer):
+    """Would the real database refuse this request with the server's key (42501)?
+    Used by both made-up services. The easily forgotten part: asking for the rows back after a
+    change (return=representation) also reads the primary key, "id", which this key may not read.
+    Then the whole request is refused and nothing changes (seen for real on 20 December 2026)."""
+    if table not in MAY_SELECT:
+        return False
+    params, back = dict(params), "return=representation" in (prefer or "")
+    used = {k for k in params if k not in ("select", "order", "limit", "offset", "on_conflict", "columns")}
+    used |= {c.split(".")[0] for c in (params.get("order") or "").split(",") if c}
+    if method == "GET" or back:
+        used |= set((params.get("select") or "*").split(","))
+    if method != "GET" and back:
+        used.add("id")
+    allowed = {"GET": True, "POST": set(body or {}) <= MAY_INSERT[table], "DELETE": table == "rate_events"}
+    return not (allowed.get(method, False) and used <= MAY_SELECT[table])
+
+
+class FakeSupabase:
     def __init__(self):
         self.tables = {"people": [], "trips": [], "reviews": [], "rate_events": []}
         self.requests = []
@@ -97,20 +116,8 @@ class FakeSupabase:
                                 return False
                         return True
 
-                    denied = {"code": "42501", "message": f"permission denied for table {table}"}
-                    readable = fake.MAY_SELECT.get(table)
-                    if readable:
-                        used = {k for k, _ in filters}
-                        if self.command == "GET":
-                            used |= set((dict(params).get("select") or "*").split(","))
-                            if dict(params).get("order"):
-                                used.add(dict(params)["order"].split(".")[0])
-                        if not used <= readable:
-                            return self._send(403, denied)
-                    if self.command == "POST" and table in fake.MAY_INSERT and not set(body) <= fake.MAY_INSERT[table]:
-                        return self._send(403, denied)
-                    if self.command == "DELETE" and table == "reviews":
-                        return self._send(403, denied)
+                    if server_key_refused(self.command, table, params, body, self.headers.get("Prefer")):
+                        return self._send(403, {"code": "42501", "message": f"permission denied for table {table}"})
 
                     if self.command == "GET":
                         found = [r for r in rows if match(r)]

@@ -241,6 +241,7 @@ ui("a full account: the trip stays here, clearly marked, and is saved once there
   await service(`
 u = next(u["id"] for u in fake.users.values() if u["email"] == "${email}")
 fake.trips += [{"user_id": u, "client_id": f"x{i}", "version": 1, "data": {"id": f"x{i}", "name": "x", "days": [{"title": "x"}]}, "name": "x", "updated_at": 0} for i in range(199)]`);
+  await p.until(`!!document.querySelector('[aria-label="Duplicate trip"], [title*="uplicate"]')`, "the planner to open");
   await p.run(`document.querySelector('[aria-label="Duplicate trip"], [title*="uplicate"]').click()`);
   await p.see("You can keep up to 200 trips");
   await p.see("Not in your account");

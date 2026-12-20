@@ -7,7 +7,10 @@
 #   stress    makes three throwaway accounts, saves one trip 20 times at the same moment
 #             in 25 rounds, tries to reach one person's data as another. DELETES NOTHING
 #   sql       prints the read-only query that describes the database
+#   clean-up  deletes those three accounts, from an exact list. Nothing else can be deleted
 #   stress-owners   prints the read-only query about the three accounts and everyone else
+#   inventory-sql   prints the read-only query that makes that list
+#   verify    checks a saved answer to that query against everything noted after the test
 #   compare   compares two answers to that query, saved in files
 #
 # Keys: typed with hidden input, kept only in this program's memory, never printed
@@ -19,6 +22,7 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import datetime
 import getpass
 import hashlib
 import io
@@ -47,7 +51,7 @@ REAL_TRIPS_UNLOCKED = False         # the approved trips test was done on 20 Dec
 REAL_PROFILE_UNLOCKED = False       # changing a name or home currency
 REAL_STRESS_UNLOCKED = False        # approval D, done once on 20 December 2026; locked again (see Scope for all it may send)
 REAL_CREATING_UNLOCKED = False      # approval D, done once on 20 December 2026; locked again. Never allows deleting
-REAL_DELETING_UNLOCKED = False      # approval E: deleting accounts and rate-limit rows
+REAL_DELETING_UNLOCKED = False      # approval E, done once on 20 December 2026; locked again: deleting the three accounts of that test (see CleanScope for all it may send)
 REAL_EMAILS_UNLOCKED = False        # approval F: sign-up, confirmation and password emails
 
 # The only things the trips test may touch, all in the dedicated test account
@@ -65,6 +69,14 @@ RECORD = ROOT / "backup" / "phase-3c5-record.txt"
 PROTECTED = ROOT / "backup" / "phase-3c5-protected-accounts.json"
 # Which accounts the simultaneous-save test made, in the same way, for a later clean-up.
 STRESS_ACCOUNTS = ROOT / "backup" / "phase-3c5-stress-accounts.json"
+# Exactly what the clean-up may delete: the answer to inventory_query.
+INVENTORY = ROOT / "backup" / "phase-3c5-cleanup-inventory.json"
+# What the database answered right after that test, and later for the clean-up: once as the
+# reference, and once more just before deleting. Without all three, nothing can be deleted.
+AFTER_TEST = ROOT / "backup" / "phase-3c5-owners-after-stress.json"
+REFERENCE = ROOT / "backup" / "phase-3c5-cleanup-reference.json"
+PREFLIGHT = ROOT / "backup" / "phase-3c5-cleanup-preflight.json"
+PREFLIGHT_MINUTES = 30
 _record = None
 
 
@@ -194,9 +206,9 @@ class Watch:
 
     @contextlib.contextmanager
     def testing(self, scope):
-        """For the simultaneous-save test: only what `scope` allows, instead of the other locks."""
-        if not self.practice and not (REAL_STRESS_UNLOCKED and REAL_CREATING_UNLOCKED):
-            raise Stop("The simultaneous-save test is locked. Nothing was sent.")
+        """For the simultaneous-save test and its clean-up: only what `scope` allows, instead of the other locks."""
+        if not self.practice and not scope.unlocked():
+            raise Stop("This is locked. Nothing was sent.")
         self.scope = scope
         try:
             yield scope
@@ -208,10 +220,12 @@ class Watch:
         name = re.sub(r"[^a-z_]", "", parts.path.removeprefix("/rest/v1/" if database else "/auth/v1/").split("/")[0])
         grant = urllib.parse.parse_qs(parts.query).get("grant_type", [""])[0] if name == "token" else ""
         what = f"{'DATABASE' if database else 'SIGN-IN '} {method} {name}{' ' + re.sub(r'[^a-z_]', '', grant) if grant else ''}"
-        not_yet = ((name == "admin" and not (REAL_CREATING_UNLOCKED if method == "POST" else REAL_DELETING_UNLOCKED)) or (name in ("signup", "recover", "verify", "resend", "otp", "magiclink") and not REAL_EMAILS_UNLOCKED)
+        not_yet = ((name == "admin" and not (REAL_CREATING_UNLOCKED and method == "POST")) or (name in ("signup", "recover", "verify", "resend", "otp", "magiclink") and not REAL_EMAILS_UNLOCKED)
                    or (name == "user" and not REAL_EMAILS_UNLOCKED) or (name == "token" and not REAL_SIGN_IN_UNLOCKED)
                    or (name in ("trips", "favorites") and not REAL_TRIPS_UNLOCKED) or (name == "profiles" and not REAL_PROFILE_UNLOCKED)
-                   or (database and method == "DELETE" and name == "rate_events" and not REAL_DELETING_UNLOCKED))
+                   or (database and method == "DELETE" and name == "rate_events")       # (deleting: only with a CleanScope)
+                   or name not in (("trips", "favorites", "profiles", "rate_events") if database else
+                                   ("admin", "signup", "recover", "verify", "resend", "otp", "magiclink", "user", "token", "logout")))       # (anything else, like reviews)
         if self.scope:
             reason = self.scope.why_not(request, parts, method, name, grant)
             if reason:
@@ -391,8 +405,12 @@ _opener = urllib.request.build_opener(_NoRedirects)
 
 def ask(keys, method, path, key="publishable", token=None, body=None):
     """(status, answer). Errors are answers too; only "no answer at all" stops the check."""
+    # After a change, the changed rows are asked back, so they can be counted. Not for the server's own
+    # tables: that also reads their "id", which no key may do, and then the change itself is refused.
+    table = urllib.parse.urlsplit(path).path.removeprefix("/rest/v1/")
+    back = "minimal" if table in SERVER_ONLY and method != "GET" else "representation"
     headers = {"apikey": keys["SUPABASE_PUBLISHABLE_KEY" if key == "publishable" else "SUPABASE_SECRET_KEY"],
-               "Accept": "application/json", "Content-Type": "application/json", "Prefer": "return=representation"}
+               "Accept": "application/json", "Content-Type": "application/json", "Prefer": f"return={back}"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(body).encode() if body is not None else None
@@ -558,32 +576,6 @@ def check_signed_out(keys, test, tokens, door=None):
     return r.finish("Signing out")
 
 
-def remove_test_account(keys, test, server):
-    """Delete the dedicated test account, and the rate-limit rows this computer made. Nothing else:
-    accounts that were there before can't be chosen, and there is no "delete everything"."""
-    r = Report()
-    mine = [u for u in accounts(keys) if test.is_test_account(u)]
-    if len(mine) != 1:
-        r.check("There is exactly one dedicated test account to delete", False, f"found {len(mine)}")
-        return r.finish("Clean-up")
-    print(f"  This deletes 1 account: the dedicated test account, with its profile, trips and favourites.\n  It can't be undone. Accounts that stay: {len(test.protected)}.")
-    if input('  Type "delete the test account" to go on: ').strip() != "delete the test account":
-        print("  Nothing was done.")
-        return False
-    say("Deleting the dedicated test account")
-    status, found = ask(keys, "DELETE", f"/auth/v1/admin/users/{mine[0]['id']}", "secret", body={"should_soft_delete": False})
-    r.check("The test account is deleted", status == 200, why(status, found))
-    status, found = ask(keys, "GET", f"/auth/v1/admin/users/{mine[0]['id']}", "secret")
-    r.check("It's gone", status == 404, why(status, found))
-    if not r.failed:
-        # only rows made from this computer: each has a code made with its own secret key
-        codes = [server.people.limits._code_for(f"account-{k}", ip) for k in ("google", "login", "signup", "delete", "profile", "forgot", "reset", "confirm") for ip in ("127.0.0.1", "::1")]
-        status, found = ask(keys, "DELETE", f"/rest/v1/rate_events?select=kind&who=in.({','.join(codes)})", "secret")
-        r.check(f"The rate-limit rows from this computer are deleted ({len(found) if isinstance(found, list) else 0})", status == 200, why(status, found))
-    r.check("The accounts that were there before are untouched", test.others_untouched())
-    return r.finish("Clean-up")
-
-
 def no_rights(status, answer):
     """Refused by the database's permissions (42501), not because the key itself is wrong."""
     return status in (401, 403) and isinstance(answer, dict) and answer.get("code") == "42501"
@@ -647,6 +639,10 @@ class Scope:
     def __init__(self):
         self.sent, self.refused, self.lock = collections.Counter(), [], threading.Lock()
         self.emails, self.tokens = set(), set()     # the three accounts', in memory only
+
+    @staticmethod
+    def unlocked():
+        return REAL_STRESS_UNLOCKED and REAL_CREATING_UNLOCKED
 
     def why_not(self, request, parts, method, name, grant):
         """None if it may be sent (and then it's counted), or a short reason."""
@@ -901,6 +897,277 @@ def stress(keys, server, watch):
 
 
 # ---------------------------------------------------------------------------
+# 4b. CLEANING UP AFTER THAT TEST (approval E)
+# ---------------------------------------------------------------------------
+# The only thing in this program that deletes. It works from a list of exactly what to
+# delete (INVENTORY, made with inventory_query), and there is no way to choose anything
+# else. If anything differs from the list, it stops, and nothing (more) is deleted.
+
+LOGIN_ROWS = "account-login"
+CLEAN_UP_WORDS = "delete the three stress-test accounts"
+
+
+def moment(text):
+    return datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+
+
+def saved(file, what):
+    try:
+        return json.loads(file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise Stop(f"{what} is missing. Nothing was deleted.") from None
+    except ValueError:
+        raise Stop(f"{what} can't be read. Nothing was deleted.") from None
+
+
+def read_inventory(file=None):
+    """The list, checked against everything else that's known. Any doubt: Stop."""
+    file = file or INVENTORY
+    def need(ok, what):
+        if not ok:
+            raise Stop(f"The clean-up list isn't right: {what}. Nothing was deleted.")
+    for path, what in ((file, "the list"), (STRESS_ACCOUNTS, "the fingerprints of the three accounts"), (PROTECTED, "the fingerprints of the accounts to keep")):
+        need(path.exists(), f"{what} is missing")
+    try:
+        found = json.loads(file.read_text(encoding="utf-8"))
+        made = json.loads(STRESS_ACCOUNTS.read_text(encoding="utf-8"))["accounts"]
+        keep = json.loads(PROTECTED.read_text(encoding="utf-8"))["accounts"]
+        people, trips = found["accounts"], found["trips"]
+        ids = [p["id"] for p in people]
+        need(len(people) == 3 and [p["name"] for p in people] == ["Check A", "Check B", "Check C"] and len(set(ids)) == 3, "there must be exactly Check A, Check B and Check C")
+        need(all(re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", i) for i in ids), "an account id looks wrong")
+        need(len(made) == 3 and [mark(i) for i in ids] == made, "these aren't the accounts the test made")
+        need(len(keep) == 1 and not set(keep) & {mark(i) for i in ids}, "an account to keep is on it")
+        need(all(re.fullmatch(ADDRESS + r"[0-9a-f]{12}@example\.com", p["email"]) and p["providers"] == ["email"] for p in people), "an address isn't a throwaway one")
+        need(sorted((ids.index(t["user"]), t["client_id"], t["name"], t["version"]) for t in trips)
+             == [(0, CHECK_TRIP, "Check", ROUNDS + 1), (1, CHECK_TRIP, "Check", 1), (2, CHECK_TRIP, "Check", 1)], "the trips aren't the three test trips")
+        need(not any(found[k] for k in ("favorites", "ai_runs", "files", "one_time_tokens", "mfa_factors")) and found["identities"] == 3, "the accounts have something unexpected")
+        need([t for t in found["linked_tables"] if not t.startswith("auth.")] == ["favorites c", "profiles c", "trip_ai_runs c", "trips c"], "other tables are linked to accounts")
+        need(found["other_accounts"] == 2, "there must be exactly two accounts to keep")
+        rows = [r for r in found["rate_events"] if r["kind"] == LOGIN_ROWS]
+        who = {r["who"] for r in rows}
+        need(len(rows) == 3 and len(who) == 1 and re.fullmatch("[0-9a-f]{40}", rows[0]["who"]) and not any(r["who"] in who for r in found["rate_events"] if r not in rows), "the rate-limit rows can't be told apart")
+        need(all(0 <= (moment(r["at"]) - moment(p["created"])).total_seconds() <= 60 for r, p in zip(sorted(rows, key=lambda r: r["at"]), people)), "the rate-limit rows don't belong to these sign-ins")
+    except Stop:
+        raise
+    except Exception:  # (missing or odd values: never guess)
+        raise Stop("The clean-up list isn't right: it can't be read. Nothing was deleted.") from None
+    return {"people": people, "rows": rows, "keep": keep[0]}
+
+
+# every table that could hold something of an account -> how many rows may mention these three
+RELATED = {"public.profiles": 3, "public.trips": 3, "public.favorites": 0, "public.trip_ai_runs": 0, "public.reviews": 0, "public.rate_events": 0,
+           "auth.users": 3, "auth.identities": 3, "auth.sessions": 3, "auth.refresh_tokens": 3, "auth.one_time_tokens": 0, "auth.mfa_factors": 0, "auth.mfa_recovery_code_sets": 0,
+           "auth.oauth_authorizations": 0, "auth.oauth_consents": 0, "auth.scim_users": 0, "auth.webauthn_challenges": 0, "auth.webauthn_credentials": 0,
+           "auth.flow_state": 0, "auth.audit_log_entries": 0, "storage.objects": 0, "storage.s3_multipart_uploads": 0, "storage.s3_multipart_uploads_parts": 0}
+
+
+def verify(file, reference=None):
+    """[(what was checked, "" or what's wrong)] for a saved answer to inventory_query. It must agree
+    with the list, with what was noted right after the test, and with the reference. Reads files only."""
+    found, listed, after = saved(file, "The answer of the database"), saved(INVENTORY, "The clean-up list"), saved(AFTER_TEST, "What was noted after the test")
+    if not isinstance(found, dict) or set(found) != set(inventory_lines()) or any(v is None for v in found.values()):
+        return [("The answer is complete", "something is missing")]
+    checks = [("The answer is complete", "")]
+
+    def check(name, problem):
+        """`problem` says what's wrong, or ""; anything unreadable is wrong too."""
+        try:
+            checks.append((name, problem()))
+        except Stop as e:
+            checks.append((name, str(e)))
+        except Exception:  # (missing or odd values: never guess)
+            checks.append((name, "it can't be read"))
+    pick = lambda rows, *names: [[r[n] for n in names] for r in rows]
+    same = lambda key, *names: pick(found[key], *names) == pick(listed[key], *names)
+    prints = lambda: found["trip_prints"]
+    check("The three accounts, their trips and their rate-limit rows pass every check of the list", lambda: read_inventory(file) and "")
+    check("They are the accounts on the list: id, name, address and time", lambda: "" if same("accounts", "id", "name", "email", "created", "providers") else "they differ")
+    check("Trips: the three rows on the list, each with its owner and version", lambda: "" if same("trips", "row", "user", "client_id", "name", "version") else "they differ")
+    check("Everything noted right after the test is still the same (12 values: versions, owners, and the fingerprints of everyone else)",
+          lambda: "" if len(after) == 12 and found["approval_d"] == after else "changed: " + ", ".join(sorted(k for k in after if found["approval_d"].get(k) != after[k])))
+
+    def contents():
+        titles = [rf"round {ROUNDS}, device ([1-9]|1\d|20)", "Check B, start", "Check C, start"]
+        for p, t, title in zip(prints(), found["trips"], titles, strict=True):
+            if p["row"] != t["row"] or not re.fullmatch(title, p["title"]) or not p["as_made"] or not re.fullmatch("[0-9a-f]{32}", p["print"]):
+                return f"the trip of {p['title'][:40]}"
+        return ""
+    check("Contents: A's trip is the last accepted save, B's and C's are as first made, and nothing was added", contents)
+
+    def times():
+        a, b, c = prints()
+        start = moment(found["accounts"][0]["created"])
+        if any(moment(p["updated"]) != moment(p["created"]) for p in (b, c)):
+            return "the trip of B or C was saved again"
+        return "" if all(0 <= (moment(p[k]) - start).total_seconds() <= 120 for p in (a, b, c) for k in ("created", "updated")) else "a trip was saved outside the test"
+    check("Times: no trip was saved after the test", times)
+    check("Profiles: the three own names, with the starting currency", lambda: "" if [[p["id"], p["name"], p["currency"]] for p in found["profile_prints"]] == [[a["id"], a["name"], "USD"] for a in found["accounts"]] else "they differ")
+    check("No unexpected records mention these accounts, in any table", lambda: "" if found["related"] == RELATED else "unexpected: " + ", ".join(sorted(k for k in {*RELATED, *found["related"]} if found["related"].get(k) != RELATED.get(k))))
+    check("No other table is linked to accounts, trips or profiles", lambda: "" if set(found["user_tables"]) <= set(RELATED) and found["trip_links"] == ["trip_ai_runs c"]
+          and all((t.split()[0] if "." in t else "public." + t.split()[0]) in RELATED for t in found["linked_tables"]) else "there is an unknown one")
+    check("Rate-limit rows: exactly the same ones, ours and the others", lambda: "" if same("rate_events", "id", "kind", "who", "at") else "they differ")
+    if reference:
+        before = saved(reference, "The reference")
+        changed = lambda: sorted(k for k in {*found, *before} if k != "checked_at" and found.get(k) != before.get(k))
+        check("Nothing at all changed since the reference, fingerprints of the whole trips and profiles included", lambda: "changed: " + ", ".join(changed()) if changed() else "")
+    return checks
+
+
+def preflight_age():
+    """"" if the check just before deleting is recent enough, or what's wrong."""
+    try:
+        minutes = (datetime.datetime.now(datetime.timezone.utc) - moment(saved(PREFLIGHT, "The check just before deleting")["checked_at"])).total_seconds() / 60
+    except (KeyError, TypeError, ValueError):
+        return "its time can't be read"
+    return "" if -2 <= minutes <= PREFLIGHT_MINUTES else f"it's older than {PREFLIGHT_MINUTES} minutes"
+
+
+def rows_query(listed):
+    """Exactly the listed rate-limit rows: by kind, by visitor code and by time (to the microsecond)."""
+    times = ",".join(f'"{r["at"]}"' for r in listed["rows"])
+    return urllib.parse.urlencode({"select": "kind,who,at", "kind": f"eq.{LOGIN_ROWS}", "who": f"eq.{listed['rows'][0]['who']}", "at": f"in.({times})"})
+
+
+class CleanScope:
+    """Everything the clean-up may send that changes something: one DELETE for each listed account,
+    and then one for the listed rate-limit rows. All else is refused before it's sent."""
+
+    def __init__(self, listed):
+        self.accounts = {f"/auth/v1/admin/users/{p['id']}" for p in listed["people"]}
+        self.rows, self.refused, self.lock = rows_query(listed), [], threading.Lock()
+
+    @staticmethod
+    def unlocked():
+        return REAL_DELETING_UNLOCKED
+
+    def why_not(self, request, parts, method, name, grant):
+        with self.lock:
+            if method == "DELETE" and parts.path in self.accounts and not parts.query:
+                self.accounts.remove(parts.path)
+                return None
+            if method == "DELETE" and parts.path == "/rest/v1/rate_events" and parts.query == self.rows and not self.accounts:
+                self.rows = None
+                return None
+        return "not on the clean-up list"
+
+
+class CleanUp:
+    def __init__(self, keys, watch):
+        self.keys, self.watch, self.report = keys, watch, Report()
+
+    def must(self, name, problem):
+        if not self.report.check(name, not problem, problem):
+            raise Halt(name)
+
+    def run(self):
+        say("Cleaning up after the simultaneous-save test: three accounts, and nothing else")
+        self.deleted = 0
+        try:
+            self.listed = read_inventory()
+            for name, problem in verify(PREFLIGHT, REFERENCE):
+                self.must(name, problem)
+            self.must("That check of the database is recent", preflight_age())
+            self.gone, self.keep, self.other_rows = set(), None, None
+            self.look("Before")
+            if not self.agreed():
+                print("  Nothing was done.")
+                return False
+            with self.watch.testing(CleanScope(self.listed)):
+                self.must("Nothing changed while waiting for your answer", preflight_age() or self.accounts_problem() or self.rows_problem())
+                for person in self.listed["people"]:
+                    self.delete(person)
+                self.delete_rows()
+            self.look("After")
+        except Halt:
+            pass
+        except Stop as e:
+            self.report.check(str(e), False)
+        except Exception as e:  # (never its details)
+            self.report.check(f"Unexpected problem: {type(e).__name__}", False)
+        say(f"  RESULT  accounts deleted: {self.deleted} of 3. Nothing is tried again by itself.")
+        return self.report.finish("Clean-up")
+
+    # ---- looking (reads only)
+    def accounts_problem(self):
+        """Are there exactly the listed accounts (minus the deleted ones) and the two to keep? "" or what's wrong."""
+        now = {u["id"]: u for u in accounts(self.keys)}
+        left = [p for p in self.listed["people"] if p["id"] not in self.gone]
+        for p in left:
+            u = now.get(p["id"])
+            if not u:
+                return f"{p['name']} isn't there"
+            if self.differs(u, p):
+                return f"{p['name']} isn't the account on the list"
+        keep = {i: u for i, u in now.items() if i not in {p["id"] for p in left}}
+        old = [i for i in keep if mark(i) == self.listed["keep"]]
+        rest = [u for i, u in keep.items() if i not in old]
+        if len(keep) != 2 or len(old) != 1 or (rest[0].get("app_metadata") or {}).get("providers") != ["google"] or str(rest[0].get("email")).startswith(ADDRESS):
+            return "the accounts to keep aren't exactly the two expected ones"
+        marks = {i: mark(json.dumps(u, sort_keys=True)) for i, u in keep.items()}
+        self.keep = self.keep or marks
+        return "" if marks == self.keep else "an account to keep has changed"
+
+    @staticmethod
+    def differs(user, person):
+        try:
+            return not (user["id"] == person["id"] and user["email"] == person["email"] and user["app_metadata"]["providers"] == ["email"]
+                        and user["user_metadata"]["display_name"] == person["name"] and moment(user["created_at"]) == moment(person["created"]))
+        except (KeyError, TypeError, ValueError):
+            return True
+
+    def rows_problem(self, left=3):
+        status, found = ask(self.keys, "GET", "/rest/v1/rate_events?select=kind,who,at&order=at.asc&limit=1000", "secret")
+        if status != 200 or not isinstance(found, list) or len(found) >= 1000:
+            return f"the rate-limit rows couldn't be read ({why(status, found)})"
+        same = lambda r: (r["kind"], r["who"], moment(r["at"]))
+        listed = sorted(map(same, self.listed["rows"]))
+        ours = sorted(x for x in map(same, found) if x in listed)
+        others = sorted(x for x in map(same, found) if x not in listed)
+        if ours != (listed if left else []):
+            return f"{len(ours)} of the 3 listed rate-limit rows are there"
+        if any(x[1] == listed[0][1] for x in others):
+            return "another rate-limit row has the same code"
+        self.other_rows = others if self.other_rows is None else self.other_rows
+        return "" if others == self.other_rows else "other rate-limit rows have changed"
+
+    def look(self, when):
+        left = 3 - len(self.gone)
+        self.must(f"{when}: {'the three listed accounts' if left else 'no test account'} and the two to keep, exactly", self.accounts_problem())
+        self.must(f"{when}: {'the three listed' if left else 'none of the listed'} rate-limit rows, and the others as they were", self.rows_problem(left))
+
+    def agreed(self):
+        print("\n  This deletes, and it can't be undone:")
+        for p in self.listed["people"]:
+            print(f"    {p['name']}  {p['email']}  {p['id']}\n             with its profile and 1 trip")
+        print(f"    3 rate-limit rows from their sign-ins\n  It keeps: the 2 other accounts, and {len(self.other_rows)} other rate-limit rows.")
+        return input(f'  Type "{CLEAN_UP_WORDS}" to go on: ').strip() == CLEAN_UP_WORDS
+
+    # ---- deleting
+    def delete(self, person):
+        path = f"/auth/v1/admin/users/{person['id']}"
+        status, found = ask(self.keys, "GET", path, "secret")       # (looked at once more, just before)
+        self.must(f"{person['name']} is still exactly the listed account", "" if status == 200 and not self.differs(found, person) else why(status, found))
+        status, found = ask(self.keys, "DELETE", path, "secret", body={"should_soft_delete": False})
+        self.must(f"{person['name']} is deleted", "" if status == 200 else why(status, found))
+        self.deleted += 1
+        self.gone.add(person["id"])
+        status, found = ask(self.keys, "GET", path, "secret")
+        self.must(f"{person['name']} is gone", "" if status == 404 else why(status, found))
+        self.must("The other accounts are untouched", self.accounts_problem())
+
+    def delete_rows(self):
+        status, found = ask(self.keys, "DELETE", "/rest/v1/rate_events?" + rows_query(self.listed), "secret")
+        self.must("The listed rate-limit rows may be deleted, and nothing was refused", "" if status in (200, 204) else why(status, found))
+        # (how many went isn't in the answer, so it's counted: our three, and not one of the others)
+        self.must("Exactly the three listed rate-limit rows are deleted", self.rows_problem(0))
+
+
+def clean_up(keys, watch):
+    return CleanUp(keys, watch).run()
+
+
+# ---------------------------------------------------------------------------
 # 5. WHAT THE DATABASE LOOKS LIKE, BEFORE AND AFTER
 # ---------------------------------------------------------------------------
 # No key of ours may read the tables' rules and permissions, so this query is run
@@ -999,7 +1266,7 @@ def owners_query():
     return f"-- Driftwise: who owns the test trips and favourites. Reads only: numbers, nothing personal.\nselect jsonb_build_object(\n  {body}\n)::text as owners"
 
 
-def stress_query():
+def stress_lines():
     """After the simultaneous-save test: the three accounts' own things in numbers, and one
     fingerprint of everything that belongs to anyone else (the same before and after)."""
     made = f"(select id from auth.users where email like '{ADDRESS}%@example.com')"
@@ -1016,8 +1283,55 @@ def stress_query():
         "other_accounts": f"(select count(*)::text || ' / ' || left(md5(string_agg(concat_ws(',', id, created_at, updated_at, last_sign_in_at), '|' order by id)), 12) from auth.users where id not in {made})",
         "other_profiles": theirs("profiles", "id"), "other_trips": theirs("trips", "user_id"), "other_favorites": theirs("favorites", "user_id"),
     }
-    body = ",\n  ".join(f"'{k}', {v}" for k, v in lines.items())
+    return lines
+
+
+def stress_query():
+    body = ",\n  ".join(f"'{k}', {v}" for k, v in stress_lines().items())
     return f"-- Driftwise: the three throwaway accounts, and everyone else. Reads only: numbers and fingerprints.\nselect jsonb_build_object(\n  {body}\n)::text as owners"
+
+
+def inventory_lines():
+    """Everything the three throwaway accounts have, to delete exactly that. It also lists which
+    tables are linked to accounts ("c": their rows go with the account)."""
+    made = f"(select id from auth.users where email like '{ADDRESS}%@example.com')"
+    count = lambda table, column="user_id", ids=made: f"(select count(*) from {table} where {column} in {ids})"
+    text_ids = f"(select x.id::text from {made} x)"
+    lines = {
+        "accounts": "(select jsonb_agg(jsonb_build_object('id', u.id, 'name', p.display_name, 'email', u.email, 'created', u.created_at, 'providers', u.raw_app_meta_data->'providers') order by u.created_at) "
+                    f"from auth.users u left join public.profiles p on p.id = u.id where u.id in {made})",
+        "trips": "(select jsonb_agg(jsonb_build_object('row', t.id, 'user', t.user_id, 'client_id', t.client_id, 'name', t.name, 'version', t.version) order by t.created_at) "
+                 f"from public.trips t where t.user_id in {made})",
+        "favorites": count("public.favorites"), "ai_runs": count("public.trip_ai_runs"), "identities": count("auth.identities"), "sessions": count("auth.sessions"),
+        "refresh_tokens": count("auth.refresh_tokens", ids=text_ids), "one_time_tokens": count("auth.one_time_tokens"), "mfa_factors": count("auth.mfa_factors"),
+        "files": count("storage.objects", "owner_id", text_ids),
+        "linked_tables": "(select jsonb_agg(conrelid::regclass::text || ' ' || confdeltype::text order by conrelid::regclass::text) from pg_constraint where contype = 'f' and confrelid = 'auth.users'::regclass)",
+        "rate_events": "(select jsonb_agg(jsonb_build_object('id', id, 'kind', kind, 'who', who, 'at', at) order by id) from public.rate_events)",
+        "other_accounts": f"(select count(*) from auth.users where id not in {made})",
+        # for verify: what was noted after the test, fingerprints of whole rows, and anything else that mentions these accounts
+        "approval_d": "jsonb_build_object(" + ", ".join(f"'{k}', {v}" for k, v in stress_lines().items()) + ")",
+        "trip_prints": "(select jsonb_agg(jsonb_build_object('row', t.id, 'title', t.data->'days'->0->>'title', 'created', t.created_at, 'updated', t.updated_at, 'print', md5(t::text), "
+                       "'as_made', (t.data - 'days' - 'saveId') = jsonb_build_object('id', t.client_id, 'name', 'Check', 'destination', 'Porto', 'country', 'Portugal', 'startDate', '2027-03-01', 'endDate', '2027-03-02', "
+                       "'travellers', 2, 'budget', 100, 'currency', 'EUR', 'updatedAt', '2026-12-20T00:00:00Z') and jsonb_array_length(t.data->'days') = 1 "
+                       "and (t.data->'days'->0) - 'title' = jsonb_build_object('id', 'd1', 'notes', '', 'activities', jsonb_build_array())) order by t.created_at) "
+                       f"from public.trips t where t.user_id in {made})",
+        "profile_prints": "(select jsonb_agg(jsonb_build_object('id', p.id, 'name', p.display_name, 'currency', p.home_currency, 'print', md5(p::text)) order by u.created_at) "
+                          f"from public.profiles p join auth.users u on u.id = p.id where p.id in {made})",
+        "related": "jsonb_build_object(" + ", ".join(f"'{t}', (select count(*) from {t} t where exists (select 1 from {made} m where to_jsonb(t)::text like '%' || m.id::text || '%'))" for t in RELATED) + ")",
+        "user_tables": "(select jsonb_agg(distinct c.table_schema || '.' || c.table_name) from information_schema.columns c join information_schema.tables b using (table_schema, table_name) "
+                       "where c.column_name in ('user_id', 'owner_id', 'owner') and b.table_type = 'BASE TABLE' and c.table_schema in ('public', 'auth', 'storage', 'private') "
+                       "and (c.table_schema, c.table_name) <> ('storage', 'buckets'))",
+        "trip_links": "(select jsonb_agg(conrelid::regclass::text || ' ' || confdeltype::text order by conrelid::regclass::text) from pg_constraint "
+                      "where contype = 'f' and confrelid in ('public.trips'::regclass, 'public.profiles'::regclass))",
+        "checked_at": "to_jsonb(now())",
+    }
+    return lines
+
+
+def inventory_query():
+    lines = inventory_lines()
+    body = ",\n  ".join(f"'{k}', {v}" for k, v in lines.items())
+    return f"-- Driftwise: what the three throwaway accounts have. Reads only.\nselect jsonb_build_object(\n  {body}\n)::text as inventory"
 
 
 def compare(before, after, title="Before and after", expected=None):
@@ -1123,11 +1437,9 @@ class Door:
             return not_yet if not REAL_TRIPS_UNLOCKED else None if path.endswith("/" + TEST_PLACE) else "not the test favourite"
         if path == "/api/me" and method == "PUT":
             return None if REAL_PROFILE_UNLOCKED else not_yet
-        if path == "/api/me/delete":
-            return None if REAL_DELETING_UNLOCKED else not_yet
         if path in ("/api/signup", "/api/login", "/api/password/forgot", "/auth/confirm", "/auth/reset"):
             return None if REAL_EMAILS_UNLOCKED else not_yet
-        return not_yet                                      # reviews, the AI, and anything new
+        return not_yet                                      # deleting an account, reviews, the AI, and anything new
 
     def before(self):
         from flask import Response, jsonify, redirect, request
@@ -1333,7 +1645,7 @@ def need_real_unlocked():
 
 
 def menu(practice, port):
-    global PROTECTED, STRESS_ACCOUNTS
+    global PROTECTED, STRESS_ACCOUNTS, INVENTORY, AFTER_TEST, REFERENCE, PREFLIGHT
     service = practice_service() if practice else contextlib.nullcontext((None, None, None))
     with service as (fake, tb, folder), keeping_record(practice):
         keys = ask_for_keys(practice, fake and fake.url)
@@ -1341,7 +1653,9 @@ def menu(practice, port):
         host = urllib.parse.urlsplit(keys["SUPABASE_URL"]).hostname
         web = None
         if practice:
-            PROTECTED, STRESS_ACCOUNTS = pathlib.Path(folder, "protected.json"), pathlib.Path(folder, "stress.json")     # (deleted with the practice folder)
+            PROTECTED, STRESS_ACCOUNTS = pathlib.Path(folder, "protected.json"), pathlib.Path(folder, "stress.json")
+            INVENTORY, AFTER_TEST = pathlib.Path(folder, "inventory.json"), pathlib.Path(folder, "after.json")
+            REFERENCE, PREFLIGHT = pathlib.Path(folder, "reference.json"), pathlib.Path(folder, "preflight.json")      # (deleted with the practice folder)
             existing = fake.add_user("existing@example.test", name="Someone Else")       # (an account that was there before)
         with settings_in_memory(keys), Watch(keys["SUPABASE_URL"], practice) as watch:
             server = door = None
@@ -1350,12 +1664,12 @@ def menu(practice, port):
                 print(f"\n  1  Check the project and the keys (reads only)\n  2  Start the site on http://localhost:{port}, for the test account only{lock(REAL_SIGN_IN_UNLOCKED, 'approved')}\n"
                       f"  3  Simultaneous saves, with three throwaway accounts{lock(REAL_STRESS_UNLOCKED and REAL_CREATING_UNLOCKED, 'approval D')}\n  4  Stop and forget the keys\n"
                       f"  5  After signing in: check the test account (reads only)\n  6  After signing out: check that it worked\n"
-                      f"  7  Delete the test account{lock(REAL_DELETING_UNLOCKED, 'approval E')}\n"
+                      f"  7  Clean up: delete those three throwaway accounts{lock(REAL_DELETING_UNLOCKED, 'approval E')}\n"
                       f"  8  Hold the next save from each browser, and let both go at once{lock(REAL_TRIPS_UNLOCKED, 'approved')}\n"
                       f"  9  Check the test trips and favourites (reads only)")
                 choice = input("Choose: ").strip()
                 print()
-                if choice in ("5", "6", "7", "8", "9") and not watch.only:
+                if choice in ("5", "6", "8", "9") and not watch.only:
                     print("  First start the site (2) and sign in.")
                 elif choice in ("8", "9") and not door:
                     print("  Only with the real test project.")
@@ -1375,7 +1689,16 @@ def menu(practice, port):
                 elif choice == "7" and not practice and not REAL_DELETING_UNLOCKED:
                     print("  Locked until approval E. Nothing was done.")
                 elif choice == "7":
-                    remove_test_account(keys, watch.only, server)
+                    if web:
+                        print("  Stop first (4), then start again and choose 7 before starting the site.")
+                        continue
+                    if practice and STRESS_ACCOUNTS.exists():
+                        answer = fake.inventory()       # (what the query answers in the real project)
+                        for file in (INVENTORY, REFERENCE, PREFLIGHT):
+                            file.write_text(json.dumps(answer), encoding="utf-8")
+                        AFTER_TEST.write_text(json.dumps(answer["approval_d"]), encoding="utf-8")
+                    with Guard(host):
+                        clean_up(keys, watch)
                 elif choice == "2" and not practice and not REAL_SIGN_IN_UNLOCKED:
                     print("  Locked: starting the site hasn't been approved yet. Nothing was done.")
                 elif choice == "1":
@@ -1419,7 +1742,7 @@ def menu(practice, port):
 
 def main(args=None):
     parser = argparse.ArgumentParser(description="Checks Driftwise against the test project. Keys are never options: they're asked for, hidden.")
-    parser.add_argument("job", choices=["menu", "sql", "owners", "stress-owners", "compare"])
+    parser.add_argument("job", choices=["menu", "sql", "owners", "stress-owners", "inventory-sql", "verify", "compare"])
     parser.add_argument("files", nargs="*", help="compare: BEFORE AFTER, or just one file to compare with what was measured on 19 December 2026")
     parser.add_argument("--practice", action="store_true", help="use a made-up Supabase on this computer")
     parser.add_argument("--port", type=int, default=5000)
@@ -1432,6 +1755,15 @@ def main(args=None):
             print(owners_query())
         elif o.job == "stress-owners":
             print(stress_query())
+        elif o.job == "inventory-sql":
+            print(inventory_query())
+        elif o.job == "verify":
+            if len(o.files) not in (1, 2):
+                raise Stop("Give one or two files.")
+            r = Report()
+            for name, problem in verify(*map(pathlib.Path, o.files)):
+                r.check(name, not problem, problem)
+            return 0 if r.finish("Before cleaning up") else 1
         elif o.job == "compare":
             if len(o.files) not in (1, 2):
                 raise Stop("Give one or two files.")
