@@ -502,6 +502,8 @@ def google_start(next_page):
         "redirect_to": f"{_site()}/auth/callback?" + urllib.parse.urlencode({"state": state}),
         "code_challenge": challenge,
         "code_challenge_method": "s256",
+        "prompt": "select_account",     # always let people choose: on a shared computer, Google
+                                        # would otherwise sign in whoever was there last
     })
 
 

@@ -98,7 +98,7 @@ class FakeAuth:
     def add_user(self, email, password=PASSWORD, provider="email", confirmed=True, name="Asha"):
         user = {"id": str(uuid.uuid4()), "email": email, "password": password if provider == "email" else None,
                 "email_confirmed_at": "2026-12-01T00:00:00Z" if confirmed else None,
-                "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
+                "created_at": "2026-12-20T00:00:00Z", "last_sign_in_at": None, "user_metadata": {"display_name": name}, "app_metadata": {"provider": provider, "providers": [provider]}}
         self.users[user["id"]] = user
         self.profiles[user["id"]] = {"id": user["id"], "display_name": name, "home_currency": "USD"}      # (the database trigger does this)
         return user
@@ -117,6 +117,7 @@ class FakeAuth:
     # ---- the service
     def _issue(self, user, session_id=None, method="password"):
         if not session_id:
+            user["last_sign_in_at"] = str(time.time())
             session_id = str(uuid.uuid4())
             self.sessions[session_id] = {"user": user["id"], "amr": [{"method": method, "timestamp": int(time.time())}]}
         now = int(time.time())
@@ -155,8 +156,10 @@ class FakeAuth:
         """profiles and trips, following migrations 0001, 0002 and 0005: Row Level
         Security, column rights, checks, the 200-trip limit and the version trigger."""
         self.rest_calls.append((method, table, dict(query), key))
-        if key != PUBLISHABLE:
+        if key not in (PUBLISHABLE, SECRET):
             return 401, {"message": "Invalid API key"}
+        if key == SECRET or not token:          # the server's key and signed-out visitors have no rights here (0005, 0006)
+            return 403 if key == SECRET else 401, {"code": "42501", "message": "permission denied"}
         user, _ = self._who(token)
         if not user:
             return 401, {"code": "PGRST301", "message": "JWT"}
@@ -194,6 +197,8 @@ class FakeAuth:
             if method == "DELETE":
                 self.favorites = [f for f in self.favorites if {"user_id": f[0], "destination_id": f[1]} not in mine]
             return 200, pick(mine)
+        if table == "trip_ai_runs" and method == "GET":
+            return 200, []
         if table != "trips":
             return 403, {"code": "42501", "message": "permission denied"}
         base = where.pop("data->>saveId", None)
@@ -206,6 +211,10 @@ class FakeAuth:
             return 200, pick(found)
         if set(body) - self.TRIP_COLUMNS - ({"client_id"} if method == "POST" else set()):
             return 403, {"code": "42501", "message": "permission denied"}
+        # a partial change keeps the other columns; a new row gets the table's defaults
+        empty = {"name": "", "destination": "", "country": "", "start_date": None, "end_date": None, "travellers": None, "budget": None, "currency": None, "data": None}
+        kept = {c: found[0].get(c, empty[c]) for c in empty} if method == "PATCH" and found else empty
+        body = {**kept, **body}
         ok = (1 <= len(body["name"]) <= 120 and len(body["destination"]) <= 120 and len(body["country"]) <= 80
               and (body["travellers"] is None or 1 <= body["travellers"] <= 99) and (body["budget"] is None or body["budget"] >= 0)
               and (body["currency"] is None or re.fullmatch("[A-Z]{3}", body["currency"])) and isinstance(body["data"], dict)
@@ -233,10 +242,14 @@ class FakeAuth:
     def answer(self, method, path, query, body, token, key):
         if path.startswith("/rest/v1/rate_events"):
             if key != SECRET:
-                return 401, {"message": "bad key"}
+                return 401, {"code": "42501", "message": "permission denied"}
             if method == "POST":
-                self.rate.append({**body, "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())})
+                self.rate.append({**body, "id": len(self.rate) + 1, "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())})
                 return 201, None
+            if method == "DELETE" and query.get("who", "").startswith("in.("):
+                codes = query["who"][4:-1].split(",")
+                gone, self.rate = [r for r in self.rate if r["who"] in codes], [r for r in self.rate if r["who"] not in codes]
+                return 200, [{"kind": r["kind"]} for r in gone]
             return 200, [r for r in self.rate if "eq." + r["kind"] == query.get("kind") and "eq." + r["who"] == query.get("who")][:int(query.get("limit", 1000))]
         if path.startswith("/rest/v1/reviews") and key == SECRET and method == "GET":
             return 200, []
@@ -251,6 +264,8 @@ class FakeAuth:
         if path == "authorize":                 # (a page the browser visits, so without a key: Google says yes at once)
             back = self.google("?" + urllib.parse.urlencode(query), self.google_email)
             return 302, {"location": back.geturl()}
+        if path.startswith("admin/") and key == PUBLISHABLE:
+            return 403, {"error_code": "not_admin"}
         if key != (SECRET if path.startswith("admin/") else PUBLISHABLE):
             return 401, {"message": "Invalid API key"}
 
@@ -326,6 +341,15 @@ class FakeAuth:
             self.sessions = {k: s for k, s in self.sessions.items() if s["user"] != user["id"]
                              or (scope == "local" and k != rest) or (scope == "others" and k == rest)}
             return 204, None
+        if path == "settings":
+            return 200, {"external": {"google": True, "email": True}, "mailer_autoconfirm": False, "disable_signup": False}
+        if path == "admin/users" and method == "GET":
+            return 200, {"users": [self._public(u) for u in self.users.values()][:int(query.get("per_page", 50))]}
+        if path == "admin/users" and method == "POST":
+            return 200, self._public(self.add_user(body["email"], body["password"], confirmed=body["email_confirm"], name=body["user_metadata"]["display_name"]))
+        if path.startswith("admin/users/") and method == "GET":
+            user = self.users.get(path.rsplit("/", 1)[1])
+            return (200, self._public(user)) if user else (404, {"error_code": "user_not_found"})
         if path.startswith("admin/users/") and method == "DELETE":
             gone = path.rsplit("/", 1)[1]
             if self.users.pop(gone, None) is None:
@@ -518,7 +542,7 @@ class Google(AuthBase):
     def test_start_uses_pkce_and_state(self):
         where, q = self.start()
         self.assertTrue(where.startswith(self.fake.url + "/auth/v1/authorize?"))
-        self.assertEqual((q["provider"], q["code_challenge_method"]), ("google", "s256"))
+        self.assertEqual((q["provider"], q["code_challenge_method"], q["prompt"]), ("google", "s256", "select_account"))
         self.assertRegex(q["code_challenge"], r"^[A-Za-z0-9_-]{43}$")
         back = urllib.parse.urlsplit(q["redirect_to"])
         self.assertEqual((back.scheme, back.netloc, back.path), ("https", "localhost", "/auth/callback"))

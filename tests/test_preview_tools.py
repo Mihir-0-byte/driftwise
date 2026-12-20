@@ -1,0 +1,903 @@
+# tests/test_preview_tools.py
+# Checks tools/start_preview.ps1 and tools/check_preview.py, only with the FAKE
+# Supabase. Nothing here contacts a real service, and real keys are never used.
+#
+# Run from the project folder:   python -m unittest discover -s tests -v
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path[:0] = [str(HERE), str(ROOT / "tools")]
+import check_preview as cp  # noqa: E402
+import test_auth as ta  # noqa: E402
+import test_backend as tb  # noqa: E402
+
+# Made-up keys in the real shape (they open nothing), to prove they never appear anywhere
+LOOKS_REAL = {"SUPABASE_PUBLISHABLE_KEY": "sb_publishable_" + "MadeUpPublic0123456789", "SUPABASE_SECRET_KEY": "sb_secret_" + "MadeUpSecret0123456789"}
+
+
+def quietly(job, *a, **k):
+    """(what it returned, everything it printed)"""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        result = job(*a, **k)
+    return result, out.getvalue()
+
+
+class ToolBase(tb.Base):
+    def setUp(self):
+        super().setUp()
+        self.fake = ta.FakeAuth()
+        self.keys = {"SUPABASE_URL": self.fake.url, **cp.PRACTICE_KEYS}
+
+    def failed(self, text):
+        return [line.strip() for line in text.splitlines() if line.strip().startswith("FAIL")]
+
+
+class Connect(ToolBase):
+    def run_it(self):
+        with cp.Guard("127.0.0.1") as guard:
+            ok, text = quietly(cp.connect, self.keys)
+        self.assertEqual((guard.refused, guard.reached), ([], {"127.0.0.1"}))
+        return ok, text
+
+    def test_all_well_and_only_reads(self):
+        self.fake.add_user("private@example.test", name="Private Person")
+        ok, text = self.run_it()
+        self.assertTrue(ok, text)
+        self.assertIn("19 of 19 passed", text)
+        self.assertEqual({c[0] for c in self.fake.calls + self.fake.rest_calls}, {"GET"})
+        for private in ("private@example.test", "Private Person", "fake-secret", "sb_publishable_test", self.fake.url):
+            self.assertNotIn(private, text)
+
+    def test_wrong_settings_are_noticed(self):
+        good = {"external": {"google": True, "email": True}, "mailer_autoconfirm": False, "disable_signup": False}
+        for change, name in (({"external": {"google": False, "email": True}}, "Google sign-in is on"), ({"external": {"google": True}}, "Email sign-in is on"),
+                             ({"mailer_autoconfirm": True}, "Email confirmation is on"), ({"disable_signup": True}, "New accounts are allowed")):
+            self.fake.force["settings"] = (200, {**good, **change})
+            ok, text = self.run_it()
+            self.assertEqual((ok, len(self.failed(text))), (False, 1), text)
+            self.assertIn(name, self.failed(text)[0])
+            self.assertIn("STOP HERE", text)
+
+    def test_too_many_rights_are_noticed(self):
+        real = self.fake.table
+        self.fake.table = lambda method, table, query, body, token, key: (200, []) if table == "trips" and key == ta.SECRET else real(method, table, query, body, token, key)
+        ok, text = self.run_it()
+        self.assertEqual([f.split("  ")[1] for f in self.failed(text)], ["The secret key can NOT read trips"])
+
+    def test_a_wrong_key_is_not_taken_for_a_good_refusal(self):
+        ok, text = quietly(cp.connect, {**self.keys, "SUPABASE_SECRET_KEY": "wrong"})
+        self.assertFalse(ok)
+        self.assertGreaterEqual(len(self.failed(text)), 6)
+        ok, text = quietly(cp.connect, {**self.keys, "SUPABASE_PUBLISHABLE_KEY": "wrong"})
+        self.assertEqual(len(self.failed(text)), 1)
+
+    def test_no_answer(self):
+        with self.assertRaisesRegex(cp.Stop, "No answer from the project"):
+            quietly(cp.connect, {**self.keys, "SUPABASE_URL": "http://127.0.0.1:9"})
+
+
+class Stress(ToolBase):
+    def run_it(self, rounds=2):
+        server = cp.load_site((tb, self.keys, self.tmp))
+        with cp.Guard("127.0.0.1", "localhost") as guard:
+            ok, text = quietly(cp.stress, self.keys, server, rounds)
+        self.assertEqual(guard.refused, [])
+        self.assertLessEqual(guard.reached, {"127.0.0.1", "localhost"})
+        return ok, text
+
+    def nothing_left(self, others=0):
+        self.assertEqual((len(self.fake.users), len(self.fake.profiles)), (others, others))
+        self.assertEqual((self.fake.trips, self.fake.favorites), ([], []))
+
+    def test_all_well_and_nothing_is_left(self):
+        mine = self.fake.add_user("me@example.test")
+        before = json.dumps(mine)
+        ok, text = self.run_it()
+        self.assertTrue(ok, text)
+        self.assertIn("26 of 26 passed", text)
+        self.nothing_left(others=1)
+        self.assertEqual(json.dumps(self.fake.users[mine["id"]]), before, "an account it didn't make was touched")
+        deleted = {c[1] for c in self.fake.calls if c[0] == "DELETE"}
+        self.assertNotIn("admin/users/" + mine["id"], deleted)
+        self.assertNotIn("me@example.test", text)
+
+    def test_it_notices_a_database_that_loses_saves(self):
+        """The whole point: if two saves could both win, it must say so."""
+        real = self.fake.table
+
+        def careless(method, table, query, body, token, key):
+            if method == "PATCH" and table == "trips":
+                query = {k: v for k, v in query.items() if k not in ("version", "data->>saveId")}
+            return real(method, table, query, body, token, key)
+        self.fake.table = careless
+        ok, text = self.run_it()
+        self.assertFalse(ok)
+        self.assertTrue(any("The same trip" in f for f in self.failed(text)), text)
+        self.nothing_left()
+
+    def test_it_notices_a_limit_that_lets_too_many_in(self):
+        real = self.fake.table
+
+        def careless(method, table, query, body, token, key):
+            status, answer = real(method, table, query, body, token, key)
+            if status == 400 and answer.get("code") == "P0001":
+                self.fake.trips.append({**body, "user_id": self.fake._who(token)[0]["id"], "version": 1, "updated_at": time.time()})
+                return 201, [{"version": 1}]
+            return status, answer
+        self.fake.table = careless
+        ok, text = self.run_it()
+        self.assertEqual(len(self.failed(text)), 1, text)
+        self.assertIn("exactly one gets in", self.failed(text)[0])
+
+    def test_it_notices_when_people_can_see_each_other(self):
+        real = self.fake.table
+
+        def careless(method, table, query, body, token, key):
+            if method == "GET" and table == "trips" and token and set(query) == {"select"}:
+                return 200, [{"user_id": t["user_id"]} for t in self.fake.trips]
+            return real(method, table, query, body, token, key)
+        self.fake.table = careless
+        ok, text = self.run_it()
+        self.assertEqual([f.split("  ")[1] for f in self.failed(text)], ["B can't see anyone else's trips"])
+        self.nothing_left()
+
+    def test_it_cleans_up_after_a_problem_half_way(self):
+        with mock.patch.object(cp.Stress, "new_trip", side_effect=KeyError("something private")):
+            ok, text = self.run_it()
+        self.assertFalse(ok)
+        self.assertIn("Unexpected problem: KeyError", text)
+        self.assertNotIn("something private", text)
+        self.nothing_left()
+
+    def test_it_says_so_when_it_cannot_clean_up(self):
+        self.fake.force["admin/users/"] = (403, {"error_code": "not_admin"})
+        with mock.patch.object(cp.time, "sleep"):
+            ok, text = self.run_it()
+        self.assertFalse(ok)
+        self.assertEqual(sum("delete it by hand" in f for f in self.failed(text)), 3, text)
+
+    def test_no_accounts_no_test(self):
+        self.fake.force["admin/users:"] = (403, {"error_code": "not_admin"})
+        ok, text = self.run_it()
+        self.assertFalse(ok)
+        self.assertIn("A test account couldn't be made", text)
+        self.assertEqual(self.fake.rest_calls, [])
+
+
+class Staying(ToolBase):
+    """It can't reach, or be talked into reaching, anything else."""
+
+    def test_only_what_was_approved_is_unlocked(self):
+        flags = {n: v for n, v in vars(cp).items() if n.endswith("_UNLOCKED")}
+        self.assertEqual(flags, {"REAL_PROJECT_UNLOCKED": True, "REAL_SIGN_IN_UNLOCKED": False, "REAL_TRIPS_UNLOCKED": False, "REAL_PROFILE_UNLOCKED": False, "REAL_STRESS_UNLOCKED": False,
+                                 "REAL_DELETING_UNLOCKED": False, "REAL_EMAILS_UNLOCKED": False})
+
+    def test_locked_means_nothing_happens(self):
+        with mock.patch.object(cp, "REAL_PROJECT_UNLOCKED", False), mock.patch.object(cp, "ask_for_keys") as asked, mock.patch.object(socket, "getaddrinfo") as looked_up:
+            code, text = quietly(cp.main, ["menu"])
+        self.assertEqual(code, 1)
+        self.assertIn("The real project is locked", text)
+        asked.assert_not_called()
+        looked_up.assert_not_called()
+
+    def test_guard_refuses_every_other_address(self):
+        with cp.Guard("127.0.0.1") as guard:
+            for host in ("supabase.com", "accounts.google.com", "8.8.8.8", "::1", "127.0.0.2"):
+                with self.assertRaises(OSError):
+                    socket.create_connection((host, 443), timeout=1)
+            with socket.socket() as s, self.assertRaises(OSError):
+                s.connect(("93.184.216.34", 443))
+            with socket.socket() as s, self.assertRaises(OSError):
+                s.connect_ex(("93.184.216.34", 443))
+            socket.create_connection(("127.0.0.1", int(self.fake.url.rsplit(":", 1)[1]))).close()
+        self.assertEqual((len(guard.refused), guard.reached), (7, {"127.0.0.1"}))
+        self.assertIsNot(socket.getaddrinfo, guard)
+
+    def test_only_the_right_project_and_the_right_keys(self):
+        import hashlib
+        import hosting
+        good = {"SUPABASE_URL": "https://test-project.supabase.co", **LOOKS_REAL}
+        with mock.patch.object(hosting, "PREVIEW_DATABASE_HOST_SHA256", hashlib.sha256(b"test-project.supabase.co").hexdigest()):
+            cp.check_settings(good, practice=False)
+            swapped = {**good, "SUPABASE_PUBLISHABLE_KEY": good["SUPABASE_SECRET_KEY"], "SUPABASE_SECRET_KEY": good["SUPABASE_PUBLISHABLE_KEY"]}
+            for bad in ({**good, "SUPABASE_URL": "https://live-project.supabase.co"}, {**good, "SUPABASE_URL": "http://test-project.supabase.co"},
+                        {**good, "SUPABASE_URL": "https://test-project.supabase.co.evil.example"}, {**good, "SUPABASE_URL": self.fake.url}, swapped,
+                        {**good, "SUPABASE_SECRET_KEY": ""}, {**good, "SUPABASE_SECRET_KEY": "eyJhbGciOi"}):
+                with self.assertRaises(cp.Stop) as e:
+                    cp.check_settings(bad, practice=False)
+                for v in LOOKS_REAL.values():
+                    self.assertNotIn(v, str(e.exception))
+
+    def test_practice_refuses_anything_that_could_be_real(self):
+        cp.check_settings(self.keys, practice=True)
+        for bad in ({**self.keys, **LOOKS_REAL}, {**self.keys, "SUPABASE_SECRET_KEY": LOOKS_REAL["SUPABASE_SECRET_KEY"]},
+                    {**self.keys, "SUPABASE_URL": "https://test-project.supabase.co"}):
+            with self.assertRaises(cp.Stop):
+                cp.check_settings(bad, practice=True)
+
+
+class WatchBase(ToolBase):
+    """Real mode, but with the fake service behind it."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = cp.load_site((tb, self.keys, self.tmp))
+        self.client = self.server.app.test_client()
+        self.record = pathlib.Path(self.tmp, "record.txt")
+        patches = [mock.patch.object(cp, "RECORD", self.record), mock.patch.object(cp, "REAL_SIGN_IN_UNLOCKED", True), mock.patch.object(cp, "REAL_TRIPS_UNLOCKED", True)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def during(self, job):
+        with cp.keeping_record(False), cp.Watch(self.fake.url) as watch:
+            _, text = quietly(job)
+        self.assertIsNone(cp._record)
+        return watch, text, self.record.read_text(encoding="utf-8")
+
+    def google(self, email="gita@example.test"):
+        start = self.client.get("/auth/google?next=/plan")
+        back = self.fake.google(start.headers["Location"], email)
+        return self.client.get(f"{back.path}?{back.query}")
+
+
+class Watching(WatchBase):
+    """What is noted, refused and stopped."""
+
+    def test_every_write_is_noted_and_nothing_private(self):
+        trip = cp.make_trip("test1", "TEST secret plans")
+
+        def job():
+            self.assertEqual(self.google().headers["Location"], "/plan")
+            base = f"1/{trip['saveId']}"
+            cp.put(self.client, trip)
+            cp.put(self.client, {**trip, "saveId": "second"}, base)
+            self.assertEqual(cp.put(self.client, {**trip, "saveId": "third"}, base)[0], 409)
+            self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE)
+            self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE)
+            cp.remove(self.client, "test1", "2/second")
+            self.client.post("/api/logout", json={}, headers=cp.SAME_SITE)
+        watch, text, record = self.during(job)
+        notes = [line.split("WRITE ")[1].split("  ", 1)[1] for line in record.splitlines() if "WRITE " in line]
+        self.assertEqual(notes, ["DATABASE POST rate_events  answer 201", "SIGN-IN  POST token pkce  answer 200", "DATABASE POST trips  answer 201, 1 row",
+                                 "DATABASE PATCH trips  answer 200, 1 row", "DATABASE PATCH trips  answer 200, 0 rows", "DATABASE POST favorites  answer 201, 1 row",
+                                 "DATABASE POST favorites  answer 409", "DATABASE DELETE trips  answer 200, 1 row", "SIGN-IN  POST logout  answer 204"])
+        self.assertFalse(watch.paused)
+        session = json.dumps(self.fake.refresh)
+        for private in ("gita", "secret plans", "test1", "kyoto", "fake-secret", "sb_publishable", "eyJ", self.fake.url, *json.loads(session)):
+            self.assertNotIn(private, record)
+
+    def test_a_failed_write_stops_all_others(self):
+        def job():
+            self.google()
+            self.fake.force["rest/trips:POST"] = (500, {})
+            self.assertEqual(cp.put(self.client, cp.make_trip("t1", "x"))[0], 503)
+            self.fake.force.clear()
+            self.assertEqual(cp.put(self.client, cp.make_trip("t1", "x"))[0], 503)
+            self.assertEqual(self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE).status_code, 503)
+            self.assertEqual(self.client.get("/api/my/trips").status_code, 200, "reading still works")
+        watch, _, record = self.during(job)
+        self.assertTrue(watch.paused)
+        self.assertEqual((self.fake.trips, self.fake.favorites), ([], []))
+        self.assertIn("STOPPED: a database write failed", record)
+        self.assertEqual(record.count("NOT SENT"), 2)
+
+    def test_refusals_are_normal_only_while_provoking_them(self):
+        def job():
+            self.google()
+            self.fake.force["rest/trips:POST"] = (403, {"code": "42501"})
+            watch = cp.urllib.request.OpenerDirector.open.__closure__[0].cell_contents
+            with cp.refusals_are_normal(watch):
+                cp.put(self.client, cp.make_trip("t1", "x"))
+                self.assertFalse(watch.paused)
+                self.fake.force["rest/trips:POST"] = (500, {})
+                cp.put(self.client, cp.make_trip("t1", "x"))
+                self.assertTrue(watch.paused)
+            self.assertFalse(watch.provoking)
+        self.during(job)
+
+    def test_what_is_not_approved_yet_is_never_sent(self):
+        def job():
+            self.google()
+            calls = len(self.fake.calls)
+            for path, body in (("/api/me/delete", {}), ("/api/signup", {"name": "A", "email": "a@example.test", "password": ta.PASSWORD}), ("/api/password/forgot", {"email": "gita@example.test"})):
+                self.assertGreaterEqual(self.client.post(path, json=body, headers=cp.SAME_SITE).status_code, 400)
+            self.client.post("/auth/confirm", data={"token_hash": "f" * 32, "type": "email"}, headers=cp.SAME_SITE)
+            self.client.post("/auth/reset", data={"token_hash": "f" * 32, "password": ta.PASSWORD, "again": ta.PASSWORD}, headers=cp.SAME_SITE)
+            self.assertEqual({c[:2] for c in self.fake.calls[calls:]}, {("GET", "user")})
+        _, _, record = self.during(job)
+        self.assertEqual([line.split("YET  ")[1] for line in record.splitlines() if "NOT ALLOWED YET" in line],
+                         ["SIGN-IN  DELETE admin", "SIGN-IN  POST signup", "SIGN-IN  POST recover", "SIGN-IN  POST verify", "SIGN-IN  POST verify"])
+        self.assertEqual(len(self.fake.users), 1)
+
+    def test_the_menu_refuses_the_three_accounts(self):
+        answers = iter(["3", "4"])
+        with mock.patch.object(cp, "ask_for_keys", return_value=dict(self.keys)), mock.patch("builtins.input", lambda _="": next(answers)):
+            code, text = quietly(cp.main, ["menu"])
+        self.assertEqual(code, 0)
+        self.assertIn("Locked until approval D. Nothing was done.", text)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_old_rate_limit_rows_are_not_cleaned_up_meanwhile(self):
+        with cp.settings_in_memory(self.keys):
+            self.assertEqual(cp.load_site().people.limits.random.random(), 1.0)
+
+
+class Dedicated(WatchBase):
+    """Only the dedicated test account, and never anyone who was there before."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.fake.add_user("owner@example.test", provider="google", name="Owner")
+        self.file = pathlib.Path(self.tmp, "protected.json")
+        p = mock.patch.object(cp, "PROTECTED", self.file)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_account(self, email="tester@gmail.com"):
+        return cp.TestAccount(self.keys, email)
+    test_account.__test__ = False
+
+    def watched(self, job, email="tester@gmail.com"):
+        test = self.test_account(email)
+        with cp.keeping_record(False), cp.Watch(self.fake.url, only=test) as watch:
+            result, text = quietly(job, test, watch)
+        return result, text, self.record.read_text(encoding="utf-8")
+
+    def test_the_whole_procedure(self):
+        before = json.dumps(self.old, sort_keys=True)
+
+        def job(test, watch):
+            self.assertEqual(self.google("Tes.ter+x@gmail.com").headers["Location"], "/plan")       # (the same Gmail account, written differently)
+            self.assertEqual(self.client.get("/api/me").get_json()["person"]["email"], "Tes.ter+x@gmail.com")
+            self.assertTrue(cp.check_account(self.keys, test, watch.tokens))
+            self.assertEqual(self.client.post("/api/logout", json={}, headers=cp.SAME_SITE).status_code, 200)
+            self.assertIsNone(self.client.get("/api/me").get_json()["person"])
+            self.assertTrue(cp.check_signed_out(self.keys, test, watch.tokens))
+        _, text, record = self.watched(job)
+        self.assertIn("Test account: 14 of 14 passed", text)
+        self.assertIn("Signing out: 3 of 3 passed", text)
+        self.assertEqual(json.dumps(self.old, sort_keys=True), before)
+        for private in ("owner@", "tester", "Tes.ter", self.old["id"], "eyJ", "fake-secret"):
+            self.assertNotIn(private, record + text)
+
+    def test_the_wrong_google_account_is_turned_away(self):
+        def job(test, watch):
+            self.assertEqual(self.google("owner@example.test").headers["Location"], "/login?problem=failed")
+            self.assertEqual(self.google("stranger@example.test").headers["Location"], "/login?problem=failed")
+            self.assertIsNone(self.client.get("/api/me").get_json()["person"])
+            self.assertIsNone(watch.tokens)
+            self.assertFalse(cp.check_account(self.keys, test, watch.tokens))
+        _, _, record = self.watched(job)
+        self.assertEqual(record.count("REFUSED: that isn't the dedicated test account"), 2)
+        self.assertEqual(self.fake.sessions, {}, "the wrong sign-in must be ended")
+        self.assertEqual((self.fake.trips, self.fake.favorites), ([], []))
+
+    def test_an_existing_address_is_refused_before_anything_starts(self):
+        self.fake.add_user("some.one@gmail.com")
+        with mock.patch.dict(cp.KNOWN, accounts="2"):
+            for email in ("owner@example.test", "OWNER@example.test", "someone+test@gmail.com"):
+                with self.assertRaisesRegex(cp.Stop, "belongs to an account that was there before"):
+                    self.test_account(email)
+        self.assertFalse(self.file.exists())
+
+    def test_unexpected_accounts_stop_it(self):
+        self.test_account()
+        self.assertEqual(json.loads(self.file.read_text())["accounts"], [cp.mark(self.old["id"])])
+        self.assertNotIn("owner", self.file.read_text())
+        self.fake.add_user("surprise@example.test")
+        with self.assertRaisesRegex(cp.Stop, "neither an old one nor this test account"):
+            self.test_account()
+        self.fake.users.clear()
+        with self.assertRaisesRegex(cp.Stop, "missing"):
+            self.test_account()
+        self.file.unlink()
+        with self.assertRaisesRegex(cp.Stop, "Expected 1 existing account, found 0"):
+            self.test_account()
+        with self.assertRaisesRegex(cp.Stop, "isn't an email"):
+            self.test_account("nonsense")
+
+    def test_the_door_stops_locked_actions_before_any_write(self):
+        """Every route of the site that isn't a plain read, tried while signed in."""
+        with mock.patch.object(cp, "REAL_TRIPS_UNLOCKED", False), mock.patch.object(cp, "MAX_SIGN_INS", 1):
+            def job(test, watch):
+                cp.Door(self.server, watch)
+                self.google("tester@gmail.com")
+                rows, calls, rest, users = len(self.fake.rate), len(self.fake.calls), len(self.fake.rest_calls), json.dumps(self.fake.users, sort_keys=True)
+                tried, count = set(), []
+                for rule in self.server.app.url_map.iter_rules():
+                    for method in rule.methods & {"POST", "PUT", "PATCH", "DELETE"}:
+                        path = rule.rule.replace("<trip_id>", "t1").replace("<place_id>", "kyoto")
+                        if path in cp.Door.HARMLESS:
+                            continue
+                        body = {"email": "gita@example.test", "password": ta.PASSWORD, "name": "x", "rating": 5, "text": "A lovely planner to use.", "city": "Porto", "question": "When to go?"}
+                        r = self.client.open(path, method=method, json=body, headers={**cp.SAME_SITE, "X-Trip-Version": "new"})
+                        self.assertEqual(r.status_code, 403, path)
+                        tried.add(path)
+                        count.append(path)
+                self.assertEqual(self.client.get("/auth/google").status_code, 403, "a second sign-in")
+                self.assertLessEqual({"/api/password/forgot", "/api/signup", "/api/login", "/api/me/delete", "/api/reviews", "/api/ask", "/auth/reset", "/auth/confirm", "/api/me"}, tried)
+                self.assertEqual((len(self.fake.rate), len(self.fake.calls), len(self.fake.rest_calls), json.dumps(self.fake.users, sort_keys=True)), (rows, calls, rest, users))
+                return len(count)
+            tried, _, record = self.watched(job)
+        self.assertEqual(record.count("(stopped before anything was written)"), tried + 1, "each one is noted, and the second sign-in")
+        self.assertGreaterEqual(tried, 12)
+        self.assertEqual(sum("WRITE " in line for line in record.splitlines()), 2, "only the sign-in itself")
+
+    def test_harmless_requests_write_nothing(self):
+        def job(test, watch):
+            cp.Door(self.server, watch)
+            for path, body in (("/api/places", {"city": "Porto"}), ("/api/nearby", {"lat": 1, "lon": 1}), ("/api/recommend", {"budget": 500, "days": 3})):
+                self.assertEqual(self.client.post(path, json=body, headers=cp.SAME_SITE).status_code, 200)
+        _, _, record = self.watched(job)
+        self.assertNotIn("WRITE", record)
+        self.assertEqual(self.fake.rate, [])
+
+    def test_reloads_are_seen_not_assumed(self):
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            page = {"Sec-Fetch-Mode": "navigate"}
+            check5 = lambda: cp.check_account(self.keys, test, watch.tokens, door)
+            check6 = lambda: cp.check_signed_out(self.keys, test, watch.tokens, door)
+            self.google("tester@gmail.com")
+            self.client.get("/plan", headers=page)                 # arriving from Google
+            self.client.get("/api/me")
+            self.assertIsNone(check5(), "no F5 yet")
+            self.client.get("/plan", headers=page)
+            self.client.get("/api/me")
+            self.assertTrue(check5())
+            self.assertIsNone(check6(), "not signed out yet")
+            self.client.post("/api/logout", json={}, headers=cp.SAME_SITE)
+            self.assertIsNone(check6(), "no F5 yet")
+            self.client.get("/login", headers=page)
+            self.client.get("/api/me")
+            self.assertTrue(check6())
+        _, text, record = self.watched(job)
+        self.assertIn("SEEN  page reloaded after signing in: signed in", record)
+        self.assertIn("SEEN  page reloaded after signing out: signed out", record)
+        self.assertIn("Test account: 14 of 14 passed", text)
+        self.assertIn("Signing out: 3 of 3 passed", text)
+
+    def test_losing_the_sign_in_on_reload_is_a_failure(self):
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            self.google("tester@gmail.com")
+            self.client.get("/plan")
+            self.client.get("/api/me")
+            self.client.delete_cookie("driftwise_auth", domain="localhost")
+            self.client.get("/plan")
+            self.client.get("/api/me")
+            self.assertFalse(cp.check_account(self.keys, test, watch.tokens, door))
+        _, text, _ = self.watched(job)
+        self.assertIn("FAIL  Extra: still signed in after F5", text)
+
+    # ---- the trips and favourites test
+    def device(self, name):
+        """A browser of its own, signed in as the test account."""
+        client = self.server.app.test_client()
+        client.environ_base["HTTP_USER_AGENT"] = name
+        self.client = client
+        self.assertIn(self.google("tester@gmail.com").headers["Location"], ("/plan", "/tool/test-trip"))
+        client.get("/api/my/trips")
+        return client
+
+    def test_the_trips_procedure(self):
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            one = self.device("One")
+            self.assertIsNone(cp.check_things(self.keys, test, watch.tokens, door), "nothing to check yet")
+            self.assertIn("isn't in the account yet", door.missing())
+            self.assertIn("TEST 3C5 Porto", one.get("/tool/test-trip").get_data(as_text=True))
+            trip = {**door.make_test_trip(), "saveId": "s1"}
+            self.assertEqual(cp.put(one, trip)[0], 200)
+            self.assertIn("Only one browser", door.missing())
+            self.assertEqual(one.get("/tool/test-trip").headers["Location"], "/plan", "not a second time")
+            two = self.device("Two")
+            self.assertIsNone(door.missing())
+            self.client = self.server.app.test_client()
+            self.assertEqual(self.client.get("/auth/google").status_code, 403, "a third sign-in")
+            self.assertTrue(cp.check_things(self.keys, test, watch.tokens, door))
+            self.assertIn("Choose 8", door.next_step())
+            # both browsers change version 1 at the same moment
+            edit = lambda title, save: {**trip, "saveId": save, "days": [{**trip["days"][0], "title": title}, trip["days"][1]]}
+            door.hold()
+            answers = cp.together([lambda: cp.put(one, edit("One", "a"), "1/s1"), lambda: cp.put(two, edit("Two", "b"), "1/s1")])
+            self.assertEqual(sorted(a[0] for a in answers), [200, 409])
+            self.assertTrue(door.pair)
+            self.assertFalse(cp.check_things(self.keys, test, watch.tokens, door), "the loser's version isn't saved yet")
+            loser, title = (two, "Two") if answers[0][0] == 200 else (one, "One")
+            copy = {**edit(title, "c"), "id": "copy1", "name": "TEST 3C5 Porto (conflicting copy)"}
+            self.assertEqual(cp.put(loser, copy)[0], 200)
+            self.assertTrue(cp.check_things(self.keys, test, watch.tokens, door))
+            for client, method, count in ((one, "put", 1), (two, "delete", 0)):
+                self.assertEqual(getattr(client, method)("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE).status_code, 200)
+                self.assertEqual(len(self.fake.favorites), count)
+                self.assertTrue(cp.check_things(self.keys, test, watch.tokens, door))
+            self.assertIn("Delete the conflicting copy", door.next_step())
+            self.assertEqual(cp.remove(loser, "copy1", "1/c")[0], 200)
+            self.assertIn("Sign out", door.next_step())
+            self.assertTrue(cp.check_things(self.keys, test, watch.tokens, door))
+            self.fake.trips.append({**self.fake.trips[0], "client_id": "copy1"})
+            self.assertFalse(cp.check_things(self.keys, test, watch.tokens, door), "a deleted trip that came back")
+        _, text, record = self.watched(job)
+        self.assertIn("SEEN  a save from each browser, let go at the same moment", record)
+        self.assertIn("NOW  2 trips: TEST 3C5 Porto (version 2), TEST 3C5 Porto (conflicting copy) (version 1)", record)
+        self.assertEqual({u for u in (t["user_id"] for t in self.fake.trips)} & {self.old["id"]}, set())
+
+    def test_the_first_sign_in_leads_to_the_test_trip(self):
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            self.assertEqual(self.google("tester@gmail.com").headers["Location"], "/tool/test-trip")
+            cp.put(self.client, door.make_test_trip())
+            self.client = self.server.app.test_client()
+            self.client.environ_base["HTTP_USER_AGENT"] = "Two"
+            self.assertEqual(self.google("tester@gmail.com").headers["Location"], "/plan")
+        self.watched(job)
+
+    def test_what_happened_last_time_is_now_explained(self):
+        """Two ordinary trips, one in each browser, and no test trip."""
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            for name in ("One", "Two"):
+                trip = {**door.make_test_trip(), "id": name, "name": "Kyoto trip"}
+                self.assertEqual(cp.put(self.device(name), trip)[0], 403)
+            self.assertIsNone(cp.check_things(self.keys, test, watch.tokens, door))
+            self.assertIn("isn't in the account yet", door.missing())
+        _, text, _ = self.watched(job)
+        self.assertIn("NOT YET  There is no test trip to check.", text)
+        self.assertNotIn("passed", text)
+
+    def test_only_the_test_trip_and_the_test_favourite(self):
+        self.fake.trips = [{"user_id": "x", "client_id": "other", "version": 1, "data": {}, "name": "Mine", "updated_at": 0}]
+
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            one = self.device("One")
+            good = door.make_test_trip()
+            writes = len(self.fake.rest_calls)
+            for name in ("Porto", "test 3c5 porto", "TEST 3C5 Porto 2", "", None):
+                self.assertEqual(cp.put(one, {**good, "name": name})[0], 403, name)
+            self.assertEqual(cp.remove(one, "other", "1/")[0], 403)
+            for place in ("porto", "kyoto2"):
+                for method in ("put", "delete"):
+                    self.assertEqual(getattr(one, method)(f"/api/my/favorites/{place}", json={}, headers=cp.SAME_SITE).status_code, 403)
+            self.assertEqual(one.put("/api/me", json={"name": "x"}, headers=cp.SAME_SITE).status_code, 403)
+            self.assertEqual(len(self.fake.rest_calls), writes)
+            for i in range(4):
+                self.assertEqual(cp.put(one, {**good, "id": f"t{i}"})[0], 200)
+            self.assertEqual(cp.put(one, {**good, "id": "t9"})[0], 403, "a fifth trip")
+        self.watched(job)
+        self.assertIn("other", [t["client_id"] for t in self.fake.trips])
+
+    def test_a_save_that_stays_alone_is_let_go(self):
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            one = self.device("One")
+            door.hold()
+            with mock.patch.object(cp, "HOLD_SECONDS", 0.2):
+                self.assertEqual(cp.put(one, door.make_test_trip())[0], 200)
+            self.assertEqual((door.pair, door.holding), (False, False))
+        _, _, record = self.watched(job)
+        self.assertIn("only one save arrived in time", record)
+
+    def test_a_lost_version_is_noticed(self):
+        def job(test, watch):
+            door = cp.Door(self.server, watch)
+            one, two = self.device("One"), self.device("Two")
+            trip = {**door.make_test_trip(), "saveId": "s1"}
+            cp.put(one, trip)
+            door.pair, door.titles = True, {1: "One", 2: "Two"}
+            self.assertFalse(cp.check_things(self.keys, test, watch.tokens, door))
+        _, text, _ = self.watched(job)
+        self.assertEqual(len(self.failed(text)), 2, text)
+
+    def test_seeing_someone_else_is_noticed(self):
+        real = self.fake.table
+
+        def careless(method, table, query, body, token, key):
+            if table == "profiles" and method == "GET" and token:
+                return 200, [{"id": i} for i in self.fake.profiles]
+            return real(method, table, query, body, token, key)
+
+        def job(test, watch):
+            self.google("tester@gmail.com")
+            self.fake.table = careless
+            self.assertFalse(cp.check_account(self.keys, test, watch.tokens))
+        _, text, _ = self.watched(job)
+        self.assertEqual([f.split("  ")[1] for f in self.failed(text)], ["It sees one profile: its own", "Asking for an existing account's data by its id gives nothing"])
+
+    def test_a_sign_out_that_did_nothing_is_noticed(self):
+        def job(test, watch):
+            self.google("tester@gmail.com")
+            self.assertFalse(cp.check_signed_out(self.keys, test, watch.tokens))
+        _, text, _ = self.watched(job)
+        self.assertEqual(len(self.failed(text)), 2)
+
+    def test_clean_up_takes_only_the_test_account(self):
+        self.fake.rate = [{"kind": "account-google", "who": "someone-elses-code", "at": "2026-12-20T00:00:00+00:00"}]
+        self.fake.favorites = [(self.old["id"], "porto")]
+        before = json.dumps(self.old, sort_keys=True)
+
+        def job(test, watch):
+            self.google("tester@gmail.com")
+            cp.put(self.client, cp.make_trip("test1", "TEST"))
+            self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE)
+            with mock.patch("builtins.input", return_value="yes"):
+                self.assertFalse(cp.remove_test_account(self.keys, test, self.server))
+            self.assertEqual(len(self.fake.users), 2)
+            with mock.patch("builtins.input", return_value="delete the test account"):
+                self.assertFalse(cp.remove_test_account(self.keys, test, self.server), "still locked")
+                self.assertEqual(len(self.fake.users), 2)
+                with mock.patch.object(cp, "REAL_DELETING_UNLOCKED", True):
+                    self.assertTrue(cp.remove_test_account(self.keys, test, self.server))
+                    self.assertFalse(cp.remove_test_account(self.keys, test, self.server), "nothing left to delete")
+        # (a locked deletion answers like a project that can't be reached)
+        real = cp.remove_test_account
+
+        def locked_is_a_stop(*a):
+            try:
+                return real(*a)
+            except cp.Stop:
+                return False
+        with mock.patch.object(cp, "remove_test_account", locked_is_a_stop):
+            _, _, record = self.watched(job)
+        self.assertIn("NOT ALLOWED YET  SIGN-IN  DELETE admin", record)
+        self.assertEqual(list(self.fake.users), [self.old["id"]])
+        self.assertEqual(json.dumps(self.old, sort_keys=True), before)
+        self.assertEqual(self.fake.favorites, [(self.old["id"], "porto")])
+        self.assertEqual([r["who"] for r in self.fake.rate], ["someone-elses-code"])
+        self.assertEqual(self.fake.trips, [])
+
+    def test_trips_stay_locked_on_their_own(self):
+        def job(test, watch):
+            self.google("tester@gmail.com")
+            with mock.patch.object(cp, "REAL_TRIPS_UNLOCKED", False):
+                self.assertEqual(cp.put(self.client, cp.make_trip("t", "x"))[0], 503)
+                self.assertEqual(self.client.put("/api/my/favorites/kyoto", json={}, headers=cp.SAME_SITE).status_code, 503)
+                self.assertEqual(self.client.put("/api/me", json={"name": "x"}, headers=cp.SAME_SITE).status_code, 503)
+        self.watched(job)
+        self.assertEqual((self.fake.trips, self.fake.favorites), ([], []))
+
+    def test_the_menu_keeps_the_next_steps_locked(self):
+        answers = iter(["2", "5", "7", "4"])
+        with mock.patch.object(cp, "REAL_SIGN_IN_UNLOCKED", False), mock.patch.object(cp, "ask_for_keys", return_value=dict(self.keys)), \
+                mock.patch("builtins.input", lambda _="": next(answers)), mock.patch.object(cp, "start_site") as started:
+            code, text = quietly(cp.main, ["menu"])
+        self.assertEqual(code, 0)
+        self.assertIn("starting the site hasn't been approved yet", text)
+        started.assert_not_called()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_practice_run_from_the_menu(self):
+        """Everything from the menu, with a made-up Google, as a rehearsal."""
+        import re
+        port = {}
+        browser = cp.urllib.request.build_opener(cp.urllib.request.HTTPCookieProcessor())
+        real_start = cp.start_site
+
+        def started(server, _):
+            web = real_start(server, 0)
+            port["is"] = web.server_port
+            return web
+
+        def visit(path, data=None):
+            url = f"http://localhost:{port['is']}"
+            request = cp.urllib.request.Request(url + path, data=data, headers={"Origin": url, "Content-Type": "application/json"})
+            return browser.open(request, timeout=10)
+
+        def answers():
+            yield "2"
+            yield "gita@example.test"
+            self.assertTrue(visit("/auth/google?next=/plan").url.endswith("/plan"))
+            self.assertIn("gita@example.test", visit("/api/me").read().decode())
+            yield "5"
+            visit("/api/logout", b"{}")
+            yield "6"
+            yield "7"
+            yield "delete the test account"
+            yield "4"
+        go = answers()
+        with mock.patch.object(cp, "hidden", side_effect=list(cp.PRACTICE_KEYS.values())), mock.patch("builtins.input", lambda _="": next(go)), mock.patch.object(cp, "start_site", started):
+            code, text = quietly(cp.main, ["menu", "--practice"])
+        self.assertEqual(code, 0, text)
+        for line in ("Test account: 14 of 14 passed", "Signing out: 3 of 3 passed", "Clean-up: 4 of 4 passed"):
+            self.assertIn(line, text)
+        self.assertIsNone(re.search("code=|state=", text))
+
+
+class Secrets(ToolBase):
+    def test_keys_are_not_options(self):
+        _, text = quietly(lambda: self.assertRaises(SystemExit, cp.main, ["menu", "--practice", "--secret-key", "x"]))
+        self.assertIn("unrecognized arguments", text)
+
+    def test_no_hidden_typing_no_question(self):
+        with mock.patch.object(cp.getpass, "getpass") as asked, mock.patch.object(sys, "stdin", io.StringIO("x")):
+            with self.assertRaisesRegex(cp.Stop, "real window"):
+                cp.hidden("Key: ")
+        asked.assert_not_called()
+        with mock.patch.object(cp, "real_window", return_value=True), mock.patch.object(cp.getpass, "getpass", side_effect=cp.getpass.GetPassWarning):
+            with self.assertRaisesRegex(cp.Stop, "can't hide"):
+                cp.hidden("Key: ")
+
+    def test_keys_leave_the_environment_again(self):
+        os.environ["SUPABASE_URL"] = "before"
+        os.environ.pop("SUPABASE_SECRET_KEY", None)
+        with self.assertRaises(ZeroDivisionError), cp.settings_in_memory({**self.keys}):
+            self.assertEqual(os.environ["SUPABASE_SECRET_KEY"], "fake-secret")
+            1 / 0
+        self.assertEqual(os.environ["SUPABASE_URL"], "before")
+        self.assertNotIn("SUPABASE_SECRET_KEY", os.environ)
+
+    def test_the_site_accepts_settings_from_memory(self):
+        """The way real mode will load the site: the normal server.py, with no file."""
+        with cp.settings_in_memory(self.keys):
+            self.assertEqual(cp.load_site().hosting.account_mode(), "supabase")
+        os.environ.pop("SUPABASE_PUBLISHABLE_KEY", None)
+        with self.assertRaisesRegex(cp.Stop, "accounts are off"):
+            cp.load_site()
+
+    def test_unexpected_problems_never_show_details(self):
+        with mock.patch.object(cp, "menu", side_effect=RuntimeError("holds " + LOOKS_REAL["SUPABASE_SECRET_KEY"])):
+            code, text = quietly(cp.main, ["menu", "--practice"])
+        self.assertEqual((code, "unexpected problem (RuntimeError)" in text, "MadeUp" in text), (1, True, False))
+
+    def test_clipboard_is_emptied_only_for_real_keys(self):
+        with mock.patch.object(cp, "empty_clipboard") as emptied, mock.patch.object(cp, "hidden", side_effect=list(cp.PRACTICE_KEYS.values())):
+            quietly(cp.ask_for_keys, True, self.fake.url)
+            emptied.assert_not_called()
+        with mock.patch.object(cp, "empty_clipboard") as emptied, mock.patch.object(cp, "hidden", side_effect=list(LOOKS_REAL.values())), \
+                mock.patch("builtins.input", return_value="https://x.supabase.co"), mock.patch.object(cp, "check_settings"):
+            _, text = quietly(cp.ask_for_keys, False)
+        self.assertEqual(emptied.call_count, 2)
+        self.assertNotIn("MadeUp", text)
+
+    def test_a_slip_with_the_keys_can_be_corrected(self):
+        record = pathlib.Path(self.tmp, "record.txt")
+        good = list(LOOKS_REAL.values())
+        typed = ["\x16", good[0], good[1] * 2, *good]      # Ctrl+V that didn't paste; then pasted twice; then right
+        with mock.patch.object(cp, "RECORD", record), mock.patch.object(cp, "real_window", return_value=True), mock.patch.object(cp, "empty_clipboard"), \
+                mock.patch.object(cp, "hidden", side_effect=typed), mock.patch("builtins.input", return_value="https://x.supabase.co"), \
+                mock.patch("hosting._is_preview_database", return_value=True), cp.keeping_record(False), cp.Guard() as guard:
+            keys, text = quietly(cp.ask_for_keys, False)
+        self.assertEqual([keys[k] for k in LOOKS_REAL], good)
+        self.assertEqual((guard.refused, guard.reached), ([], set()), "nothing is contacted while asking")
+        noted = record.read_text(encoding="utf-8")
+        self.assertIn("Only 1 characters of the publishable key arrived", noted)
+        self.assertIn("The secret key was pasted more than once", noted)
+        self.assertNotIn("MadeUp", noted + text)
+
+    def test_giving_up_is_noted_with_the_reason(self):
+        record = pathlib.Path(self.tmp, "record.txt")
+        with mock.patch.object(cp, "RECORD", record), mock.patch.object(cp, "real_window", return_value=True), mock.patch.object(cp, "empty_clipboard"), \
+                mock.patch.object(cp, "hidden", return_value="short"), mock.patch("builtins.input", return_value="https://x.supabase.co"):
+            code, _ = quietly(cp.main, ["menu"])
+        self.assertEqual(code, 1)
+        self.assertEqual(record.read_text(encoding="utf-8").count("NOT RIGHT YET"), 2)
+        self.assertIn("STOPPED: Only 5 characters", record.read_text(encoding="utf-8"))
+
+    def test_the_sites_log_leaves_out_one_time_codes(self):
+        server = cp.load_site((tb, self.keys, self.tmp))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            web = cp.start_site(server, 0)
+            url = f"http://127.0.0.1:{web.server_port}/auth/callback?code=one-time-code&state=hidden-state"
+            with contextlib.suppress(Exception):
+                cp._opener.open(url, timeout=5).read()
+            for _ in range(50):
+                if "site:" in out.getvalue():
+                    break
+                time.sleep(0.02)
+            web.shutdown()
+            web.server_close()
+        self.assertEqual(out.getvalue().strip(), "site: GET /auth/callback 303")
+
+    def test_the_script_only_hands_over(self):
+        """The PowerShell part never touches a key."""
+        text = (ROOT / "tools" / "start_preview.ps1").read_text(encoding="ascii")
+        code = "\n".join(line for line in text.splitlines() if not line.startswith("#"))
+        for word in ("Read-Host", "$env:", "Out-File", "Set-Content", "Add-Content", "SecureString", "Transcript", "supabase", "key"):
+            self.assertNotIn(word.lower(), code.lower())
+
+
+class State(unittest.TestCase):
+    def state(self, **change):
+        return {**{n: "0" for n in cp.STATE}, **cp.KNOWN, "constraints_server": "9 / 0123456789ab",
+                "indexes_server": "3 / 0123456789ab", **change}
+
+    def test_the_query_only_reads(self):
+        import re
+        query = cp.state_query()
+        code = re.sub(r"'(?:[^']|'')*'", "''", "\n".join(query.splitlines()[1:])).lower()
+        self.assertTrue(code.startswith("select "))
+        self.assertNotIn(";", query)
+        self.assertEqual(code.count("("), code.count(")"))
+        for word in ("insert", "update", "delete", "create", "alter", "drop", "grant", "revoke", "truncate", "set", "call", "do", "copy", "into", "nextval", "setval"):
+            self.assertIsNone(re.search(rf"\b{word}\b", code), word)
+        for private in ("display_name", "encrypted_password", "raw_user_meta_data", "data::"):
+            self.assertNotIn(private, query)
+
+    def test_the_owners_query_only_reads(self):
+        import re
+        query = cp.owners_query()
+        code = re.sub(r"'(?:[^']|'')*'", "''", "\n".join(query.splitlines()[1:])).lower()
+        self.assertTrue(code.startswith("select "))
+        self.assertNotIn(";", query)
+        self.assertEqual(code.count("("), code.count(")"))
+        for word in ("insert", "update", "delete", "create", "alter", "drop", "grant", "truncate", "set", "call", "do", "into", "email"):
+            self.assertIsNone(re.search(rf"\b{word}\b", code), word)
+
+    def test_expected_changes(self):
+        ok, text = quietly(cp.compare, self.state(), self.state(accounts="2", trips="1"), expected={"accounts": "2", "trips": "1"})
+        self.assertTrue(ok, text)
+        for change, expected in (({"accounts": "3"}, {"accounts": "2"}), ({"accounts": "2", "policies": "9 / 0"}, {"accounts": "2"}), ({}, {"trips": "1"})):
+            self.assertFalse(quietly(cp.compare, self.state(), self.state(**change), expected=expected)[0])
+        self.assertEqual(quietly(cp.main, ["compare", "a", "b", "--expect", "nonsense=1"])[0], 1)
+
+    def test_compare(self):
+        ok, text = quietly(cp.compare, self.state(), self.state(rate_events="7", rate_events_counter="50", reviews_counter="1"))
+        self.assertTrue(ok, text)
+        for change in ({"policies": "10 / ffffffffffff"}, {"functions": "6 / d5e77e9620fd"}, {"trips": "1"}, {"accounts": "2"}, {"check_accounts": "1"},
+                       {"permissions_personal": "ffffffffffff"}, {"migrations": "0000,0001"}, {"tables": "trips"}):
+            ok, text = quietly(cp.compare, self.state(), self.state(**change))
+            self.assertEqual((ok, text.count("FAIL")), (False, 1), change)
+        ok, text = quietly(cp.compare, self.state(rate_events="9"), self.state())
+        self.assertFalse(ok)
+
+    def test_saved_answers_hold_nothing_personal(self):
+        good = self.state()
+        self.assertEqual(cp.read_state(json.dumps(good)), good)
+        for bad in ("", "[]", "{}", json.dumps({**good, "extra": "1"}), json.dumps({**good, "accounts": "someone@example.test"}),
+                    json.dumps({**good, "tables": "trips; drop"}), json.dumps({**good, "trips": 3})):
+            with self.assertRaises(cp.Stop):
+                cp.read_state(bad)
+
+    def test_from_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = pathlib.Path(folder, "a.json"), pathlib.Path(folder, "b.json")
+            a.write_text(json.dumps(self.state()))
+            b.write_text(json.dumps(self.state(trips="3")))
+            self.assertEqual([quietly(cp.main, ["compare", *map(str, f)])[0] for f in ([a], [a, a], [a, b], [b], [a, "missing"], [])], [0, 0, 1, 1, 1, 1])
+
+
+@unittest.skipUnless(os.name == "nt", "checks a Windows window")
+class RealWindow(unittest.TestCase):
+    """Starts the script in a real (invisible) window, types the practice keys on its
+    keyboard, and reads its screen: what's typed must not appear there."""
+
+    def test_the_whole_script(self):
+        before = {p: p.stat().st_mtime_ns for p in ROOT.rglob("*") if p.is_file() and not {"node_modules", ".git", "__pycache__"} & set(p.parts)}
+        driver = subprocess.run([sys.executable, "-B", str(HERE / "window_driver.py")], capture_output=True, text=True, timeout=180, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(driver.returncode, 0, driver.stderr[-1500:])
+        seen = json.loads(driver.stdout)
+        screen = seen["screen"]
+        self.assertIn("received, 19 characters", screen)
+        self.assertIn("received, 11 characters", screen)
+        self.assertIn("19 of 19 passed", screen)
+        self.assertIn("26 of 26 passed", screen)
+        self.assertIn("The keys are forgotten.", screen)
+        self.assertEqual(seen["exit"], 0)
+        # (the practice keys are shown once, in the greeting; typing them adds nothing)
+        self.assertEqual((screen.count("sb_publishable_test"), screen.count("fake-secret")), (1, 1))
+        self.assertEqual(seen["wrong_key"], {"refused": True, "shown": 0})
+        self.assertEqual(set(seen["addresses"]) - {"127.0.0.1", "::1"}, set(), "it opened a connection to another address")
+        self.assertFalse(seen["history"], "something typed is in PowerShell's list of earlier commands")
+        after = {p: p.stat().st_mtime_ns for p in ROOT.rglob("*") if p.is_file() and not {"node_modules", ".git", "__pycache__"} & set(p.parts)}
+        self.assertEqual({str(p) for p in after if before.get(p) != after[p]}, set(), "it wrote a file in the project")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
