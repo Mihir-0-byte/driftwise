@@ -210,16 +210,16 @@ export default function TripForm({ initial, submitLabel, onSubmit, onCancel, onD
       </div>
 
       {/* WHEN · WHO · HOW MUCH */}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="rounded-2xl border border-line bg-paper/60 p-4 sm:col-span-2">
           <p className="flex items-center justify-between text-xs text-mute">
             <span className="flex items-center gap-1.5"><CalendarRange size={14} aria-hidden="true" /> When</span>
             <span className="rounded-full bg-sky-soft px-2.5 py-0.5 font-medium text-sky-deep">{days} {days === 1 ? "day" : "days"}{nights ? ` · ${nights} ${nights === 1 ? "night" : "nights"}` : ""}</span>
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <input type="date" aria-label="Departure" className="field min-w-0 flex-1 py-2" value={v.startDate} onChange={(e) => { const s0 = e.target.value; setV((x) => ({ ...x, startDate: s0, endDate: x.endDate < s0 ? s0 : x.endDate })); }} />
-            <span className="text-mute" aria-hidden="true">→</span>
-            <input type="date" aria-label="Return" className="field min-w-0 flex-1 py-2" value={v.endDate} min={v.startDate} onChange={(e) => set("endDate", e.target.value)} />
+            <input type="date" aria-label="Departure" className="field min-w-0 flex-1 basis-full py-2 sm:basis-0" value={v.startDate} onChange={(e) => { const s0 = e.target.value; setV((x) => ({ ...x, startDate: s0, endDate: x.endDate < s0 ? s0 : x.endDate })); }} />
+            <span className="hidden text-mute sm:inline" aria-hidden="true">→</span>
+            <input type="date" aria-label="Return" className="field min-w-0 flex-1 basis-full py-2 sm:basis-0" value={v.endDate} min={v.startDate} onChange={(e) => set("endDate", e.target.value)} />
             <span className="flex gap-1">
               <button type="button" className="icon-btn h-9 w-9 border border-line" onClick={() => shiftDays(-1)} aria-label="One day shorter"><Minus size={15} /></button>
               <button type="button" className="icon-btn h-9 w-9 border border-line" onClick={() => shiftDays(1)} aria-label="One day longer"><Plus size={15} /></button>

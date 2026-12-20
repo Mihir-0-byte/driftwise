@@ -423,22 +423,38 @@ ui("every page opens without errors, and nothing is asked for twice", async () =
   await p.until(`location.pathname === "/plan"`);
 });
 
-for (const [name, width, height] of [["small phone", 360, 740], ["tablet", 768, 1024], ["laptop", 1280, 800]] as const) {
+for (const [name, width, height] of [["small phone", 360, 740], ["phone", 375, 812], ["tablet", 768, 1024], ["laptop", 1280, 800]] as const) {
   ui(`on a ${name}, nothing runs off the side and the account is within reach`, async () => {
     const email = await person("Maximiliana Featherstonehaugh"), p = await device(site, width, height);
+    // Always against the real width of the screen. Not innerWidth: a phone makes that bigger when the
+    // page is too wide, so comparing with it never shows anything.
     const fits = async (where: string) => {
-      const wide = await p.run<string[]>(`[...document.querySelectorAll("main *, [role=status] *, [role=dialog] *")].filter((el) => { const r = el.getBoundingClientRect(); return visible(el) && (r.right > innerWidth + 1 || r.left < -1) && !el.closest(".leaflet-container, canvas, [aria-hidden=true], ul, svg, [class*=overflow-x]"); }).slice(0, 4).map((el) => el.tagName + "." + String(el.className).slice(0, 60))`);
-      const page = await p.run<number>("document.documentElement.scrollWidth - innerWidth");
-      assert.ok(page <= 0, `${where} is ${page}px too wide`);
+      const wide = await p.run<string[]>(`[...document.querySelectorAll("main *, [role=status] *, [role=dialog] *")].filter((el) => { const r = el.getBoundingClientRect(); return visible(el) && (r.right > ${width} + 1 || r.left < -1) && !el.closest(".leaflet-container, canvas, [aria-hidden=true], ul, svg, [class*=overflow-x]"); }).slice(0, 4).map((el) => el.tagName + "." + String(el.className).slice(0, 60))`);
+      const over = `Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) - ${width}`;
+      await p.until(`${over} <= 0`, "").catch(() => {});       // (an opening animation may stick out for a moment)
+      const page = await p.run<number>(over);
+      assert.ok(page <= 0, `${where} is ${page}px too wide for ${width}px`);
       return wide;
     };
+    const pages = async (who: string) => {
+      for (const [path, shows] of [["/", "Every trip starts"], ["/explore", "The atlas"], ["/plan", "Total budget"]]) {
+        await p.go(path);
+        await p.see(shows);
+        await fits(`${path}, ${who}`);
+        if (path === "/plan") {              // a date needs about 140px to be read, with its calendar button
+          const dates = await p.run<number[]>(`[...document.querySelectorAll("main input[type=date]")].map((e) => Math.round(e.getBoundingClientRect().width))`);
+          assert.ok(dates.length === 2 && dates.every((w) => w >= 140), `the dates are cut off: ${dates}px wide`);
+        }
+      }
+    };
+    await pages("signed out");
     await p.go("/login");
     await p.see("Continue with Google");
     assert.deepEqual(await fits("/login"), []);
     await signIn(p, email);
     await p.see("Welcome back");
     assert.deepEqual(await p.run(`(() => { const r = [...document.querySelectorAll("[role=status]")].find((x) => x.innerText.includes("Welcome back")).getBoundingClientRect(); return [r.left >= 0, r.right <= innerWidth, r.bottom <= innerHeight]; })()`), [true, true, true]);
-    for (const path of ["/", "/explore", "/plan"]) { await p.go(path); await fits(path); }
+    await pages("signed in");
     await p.go("/login");
     await p.see("Home currency");
     await p.click("Delete my account");

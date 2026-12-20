@@ -34,13 +34,23 @@
   <main>
     <article class="section container prose">
       <h1>Privacy</h1>
-      <p class="lead">Driftwise has no ads and doesn't sell or share data for advertising. The only cookie it sets is the one that keeps you signed in.</p>
-      <p class="hint">Last updated 16 December 2026.</p>
+      <p class="lead">Driftwise has no ads and doesn't sell or share data for advertising. It only sets the cookies it needs for signing in.</p>
+      <p class="hint">Last updated 20 December 2026.</p>
 
       <h2>Your account</h2>
-      <p>You need a free account to have Driftwise make an itinerary. Your account keeps your name, your email address, and your trips (destinations, dates, plans, budgets and notes), so you can open them on any device. Your password is never stored: only a scrambled version (a hash) that can check it but can't be turned back into it. Accounts are stored in a Supabase database and are never shown to other people, sold or used to send you marketing.</p>
-      <p>Signing in sets one cookie, which only says which account is signed in. It lasts 30 days, or until you sign out. Signing out also removes your trips from that browser.</p>
-      <p>To delete your account and every trip in it, sign in, click your initial at the top of the page, choose "Account", then "Delete my account". It's removed at once.</p>
+      <p>You need a free account to have Driftwise make an itinerary. Your account keeps your name, your email address, the currency you choose, your favourite places, and your trips (destinations, dates, plans, budgets and notes), so you can open them on any device. Other people can't see them, and they are never sold or used to send you marketing.</p>
+      <p>Accounts are kept by Supabase, which runs our database and checks sign-ins. If you use a password, Supabase stores only a scrambled version of it (a hash), which can check the password but can't be turned back into it. We never store your password ourselves.</p>
+      <p>If you sign in with Google, Google tells us your name, your email address and the address of your profile picture. We never see your Google password, and we don't get access to your mail, files or contacts. Google and Supabase can see that you signed in to Driftwise.</p>
+
+      <h2>Emails</h2>
+      <p>We only send an email when you ask for something that needs one: to confirm your address, or to choose a new password. They are sent by Resend, which receives your email address and the text of the email, and keeps its data in the United States. We don't track whether you open them.</p>
+
+      <h2>Cookies</h2>
+      <p>Signing in sets one cookie that keeps you signed in. It lasts up to 30 days after your last visit, or until you sign out. While you sign in with Google or choose a new password, a second cookie is used for at most 10 minutes. Scripts on the page can't read these cookies, and none of them is used to follow you.</p>
+      <p>Your browser also keeps a copy of your trips and favourites, so the planner works without a connection. Signing out removes them from that browser.</p>
+
+      <h2>Deleting your account</h2>
+      <p>Sign in, open your account page from your initial at the top, and choose "Delete my account". Your account, every trip in it and your favourites are deleted at once. Copies in our providers' backups and logs disappear when those are cleared.</p>
 
       <h2>Visit counts</h2>
       <p>We count visits with GoatCounter to see how many people use the site and which features they use, like how many trips are planned. GoatCounter keeps totals: the pages visited, the site a visitor came from, the browser, the country and the screen size. According to GoatCounter, it doesn't store IP addresses or anything that identifies a person.</p>
@@ -55,10 +65,10 @@
       <p>A review keeps its rating, its text, and the name and place you choose to add. Reviews are stored in a Supabase database and shown publicly once approved. We may decline or remove any review. To have yours removed, <a href="https://github.com/Mihir-0-byte/driftwise/issues" target="_blank" rel="noopener">open an issue on GitHub</a> with the text of the review.</p>
 
       <h2>Limits that use your IP address</h2>
-      <p>To stop the AI, the reviews and sign-in being misused (for example someone guessing passwords), the server counts how often each visitor uses them. Your IP address itself is never stored: it's turned into a scrambled code that can't be turned back into the address, and that code is saved with the time of each use in our Supabase database, so the limits work across all of our servers. These records are deleted after two days.</p>
+      <p>To stop the AI, the reviews and sign-in being misused (for example someone guessing passwords), the server counts how often each visitor uses them. Your IP address itself is never stored: it's turned into a scrambled code that can't be turned back into the address, and that code is saved with the time of each use in our Supabase database, so the limits work across all of our servers. Records older than two days are cleared out regularly.</p>
 
-      <h2>Other services the page loads</h2>
-      <p>Like most websites, using Driftwise means some services receive your IP address in the normal course of sending you files: Render, which hosts the site and keeps standard request logs; Google Fonts, for the typeface; cdnjs, for the 3D library; and jsDelivr, for the map of the Earth behind the globe. Each has its own privacy policy.</p>
+      <h2>Other services that receive your IP address</h2>
+      <p>Your browser gets some files straight from other services. In the normal course of sending them, they receive your IP address: our hosting provider, which keeps standard request logs; OpenStreetMap, for the map in the planner; and Wikimedia, for photos of places. If you sign in with Google, so do Google and Supabase. The older version of the site and a few of its pages, including this one, also load their typeface from Google Fonts, and the old globe comes from cdnjs and jsDelivr. Each has its own privacy policy.</p>
 
       <h2>Questions</h2>
       <p>Ask anything about this page by <a href="https://github.com/Mihir-0-byte/driftwise/issues" target="_blank" rel="noopener">opening an issue on GitHub</a>.</p>
